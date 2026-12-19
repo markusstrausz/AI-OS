@@ -1,5 +1,15 @@
 # AI-OS (x86-64 Self-Hosted Workstation – v1.1)
 
+<p align="center">
+  <img src="assets/marinios-logo.png" alt="MariniOS Logo" width="240">
+</p>
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/marinios-logo.png" alt="MariniOS branding" width="480">
+</p>
+
 Eigenentwicklung eines 64-Bit-Betriebssystems (x86-64) in **C** und **Assembler (NASM)** auf Basis des **Limine**-Bootloaders — **USB-bootfähig (BIOS + 64-Bit-UEFI)**, **Live-RAM- & SATA-fähig**, mit **eigenem C-Compiler**, **C-IDE**, **Texteditor**, **HTML-Webbrowser**, **Task Manager**, **Crash Manager**, **Netzwerkstack** und **Gemini-KI-Anbindung**.
 
 ## Architektur & Stack

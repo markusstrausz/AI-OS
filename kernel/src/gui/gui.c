@@ -18,6 +18,7 @@
 #include "fs/tar.h"
 #include "fs/vfs.h"
 #include "lib/kstring.h"
+#include "lib/png.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "net/net.h"
@@ -28,6 +29,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+
+extern const uint8_t embedded_marinios_logo[];
+extern const uint64_t embedded_marinios_logo_size;
 
 #define TOPBAR_H    28
 #define DOCK_H      50
@@ -102,6 +106,9 @@ static uint64_t g_mon_last_tick = 0;
 
 static uint64_t g_scr_w = 1280;
 static uint64_t g_scr_h = 800;
+static uint32_t *g_logo_argb;
+static uint32_t g_logo_w;
+static uint32_t g_logo_h;
 
 static void save_os_cfg(void) {
     OsConfig cfg;
@@ -518,13 +525,32 @@ static const DockItem g_dock[17] = {
     { "Display",  ICO_HW,      0x60A5FA, WIN_HW }
 };
 
+static void draw_marinios_logo(int32_t x, int32_t y, int32_t size) {
+    if (!g_logo_argb || g_logo_w == 0 || g_logo_h == 0) return;
+    for (int32_t yy = 0; yy < size; ++yy) {
+        int32_t sy = (yy * (int32_t)g_logo_h) / size;
+        for (int32_t xx = 0; xx < size; ++xx) {
+            int32_t sx = (xx * (int32_t)g_logo_w) / size;
+            uint32_t pixel = g_logo_argb[(size_t)sy * g_logo_w + sx];
+            if ((pixel & 0xFF000000u) != 0) {
+                fb_fill_rect((uint32_t)(x + xx), (uint32_t)(y + yy), 1u, 1u, pixel & 0xFFFFFFu);
+            }
+        }
+    }
+}
+
 static void draw_desktop(int32_t mx, int32_t my) {
     fb_draw_wallpaper(g_theme_id);
 
-    /* Subtle top-right brand badge */
-    int32_t bx = (int32_t)g_scr_w - 246;
-    fb_fill_round_rect_alpha(bx, TOPBAR_H + 10, 234, 26, 8, th_glass_bar(), 150);
-    fb_draw_text_scaled((uint32_t)(bx + 12), (uint32_t)(TOPBAR_H + 19), th_accent(), 0, 1, 1, "MariniOS Prism // x86-64");
+    /* MariniOS branding */
+    int32_t logo_size = (g_scr_h >= 800) ? 112 : 80;
+    int32_t bx = (int32_t)g_scr_w - logo_size - 18;
+    int32_t by = TOPBAR_H + 10;
+    fb_fill_round_rect_alpha(bx - 8, by - 8, logo_size + 16, logo_size + 48, 12, th_glass_bar(), 150);
+    draw_marinios_logo(bx, by, logo_size);
+    int32_t label_w = (int32_t)kstrlen("MariniOS Prism") * 8;
+    fb_draw_text_scaled((uint32_t)(bx + (logo_size - label_w) / 2), (uint32_t)(by + logo_size + 8),
+                        COL_TEXT, 0, 1, 1, "MariniOS Prism");
 
     /* Clean left-column desktop shortcuts (6 key apps) */
     static const int desk_idx[6] = { 0, 1, 3, 4, 5, 14 };
@@ -1885,6 +1911,13 @@ static void handle_key(char c) {
 
 void gui_run(const char *cpu_brand, const char *cpu_vendor) {
     fb_get_info(&g_scr_w, &g_scr_h, NULL, NULL);
+    g_logo_argb = NULL;
+    g_logo_w = 0;
+    g_logo_h = 0;
+    if (embedded_marinios_logo_size > 0) {
+        png_decode(embedded_marinios_logo, (size_t)embedded_marinios_logo_size,
+                    &g_logo_w, &g_logo_h, &g_logo_argb);
+    }
     kstrncpy(g_cpu_brand, cpu_brand ? cpu_brand : "", sizeof(g_cpu_brand));
     kstrncpy(g_cpu_vendor, cpu_vendor ? cpu_vendor : "x86-64", sizeof(g_cpu_vendor));
 

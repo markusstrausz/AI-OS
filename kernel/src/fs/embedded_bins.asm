@@ -33,6 +33,8 @@ global embedded_studio_elf
 global embedded_studio_elf_size
 global embedded_bootx64_efi
 global embedded_bootx64_efi_size
+global embedded_marinios_logo
+global embedded_marinios_logo_size
 
 align 16
 embedded_hello_elf:
@@ -145,3 +147,10 @@ embedded_bootx64_efi:
 embedded_bootx64_efi_end:
 embedded_bootx64_efi_size:
     dq embedded_bootx64_efi_end - embedded_bootx64_efi
+
+align 16
+embedded_marinios_logo:
+    incbin "assets/marinios-logo.png"
+embedded_marinios_logo_end:
+embedded_marinios_logo_size:
+    dq embedded_marinios_logo_end - embedded_marinios_logo
