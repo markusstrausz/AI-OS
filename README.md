@@ -10,6 +10,10 @@
   <img src="docs/screenshots/marinios-logo.png" alt="MariniOS branding" width="480">
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/marinios-desktop.png" alt="MariniOS Desktop" width="960">
+</p>
+
 Eigenentwicklung eines 64-Bit-Betriebssystems (x86-64) in **C** und **Assembler (NASM)** auf Basis des **Limine**-Bootloaders — **USB-bootfähig (BIOS + 64-Bit-UEFI)**, **Live-RAM- & SATA-fähig**, mit **eigenem C-Compiler**, **C-IDE**, **Texteditor**, **HTML-Webbrowser**, **Task Manager**, **Crash Manager**, **Netzwerkstack** und **Gemini-KI-Anbindung**.
 
 ## Herkunft des Namens „Marini“
