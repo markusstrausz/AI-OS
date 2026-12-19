@@ -16,6 +16,12 @@ Eigenentwicklung eines 64-Bit-Betriebssystems (x86-64) in **C** und **Assembler 
 
 **Marini** setzt sich aus **Markus** und **Gemini** zusammen. Der Name verbindet den Entwicklernamen mit der Gemini-KI, die als KI-Assistent direkt in AI-OS integriert ist.
 
+## Lizenz und Drittanbieter
+
+MariniOS steht unter der **GNU General Public License v3.0 oder später** (`GPL-3.0-or-later`). Die vollständige Lizenz befindet sich in [LICENSE](LICENSE).
+
+Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dokumentiert. Insbesondere behält der Limine-Bootloader seine eigene BSD-2-Clause-Lizenz; seine Lizenzdatei liegt in [limine/LICENSE](limine/LICENSE).
+
 ## Architektur & Stack
 - **Architektur:** x86-64 (Higher-Half Kernel ab `0xffffffff80000000`, `-mcmodel=kernel`, 2 MiB HHDM Large Pages + isolierte User-PML4s)
 - **Bootloader:** Limine (`v9.x`, Hybrid-ISO + natives FAT32-USB-Image `EFI\BOOT\BOOTX64.EFI`)
