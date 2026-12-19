@@ -1,0 +1,17 @@
+# Build outputs
+/build/
+*.elf
+*.iso
+*.img
+*.o
+*.a
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Python cache
+__pycache__/
+*.py[cod]

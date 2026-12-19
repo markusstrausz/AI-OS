@@ -1,0 +1,37 @@
+#ifndef AIOS_VFS_H
+#define AIOS_VFS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define VFS_MAX_NAME     64
+#define VFS_MAX_CHILDREN 32
+
+typedef enum {
+    VFS_FILE = 1,
+    VFS_DIR  = 2
+} VfsType;
+
+typedef struct VfsNode {
+    char            name[VFS_MAX_NAME];
+    VfsType         type;
+    uint8_t        *data;
+    size_t          size;
+    size_t          capacity;
+    struct VfsNode *parent;
+    struct VfsNode *children[VFS_MAX_CHILDREN];
+    int             child_count;
+} VfsNode;
+
+void     vfs_init(void);
+VfsNode *vfs_root(void);
+VfsNode *vfs_resolve(const char *path);
+VfsNode *vfs_mkdir(const char *path);
+VfsNode *vfs_create_file(const char *path, const void *data, size_t size);
+int      vfs_write_file(const char *path, const void *data, size_t size);
+int      vfs_read_file(const char *path, const void **data_out, size_t *size_out);
+int      vfs_stat(const char *path, VfsType *type_out, size_t *size_out);
+int      vfs_list(const char *dir_path, VfsNode **out_nodes, int max_out);
+int      vfs_delete(const char *path);
+
+#endif

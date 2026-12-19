@@ -1,0 +1,14 @@
+AI-OS v0.7 - Live-RAM Operating System
+======================================
+This system runs 100% inside physical RAM:
+- Kernel, VFS (/bin, /home, /sys, /ramdisk), GUI & Userland apps
+  are loaded into memory at boot via Limine (BIOS or 64-bit UEFI).
+- Zero disk writes are required during operation.
+- After booting from a USB stick, you may safely use the entire OS
+  even without further USB storage reads.
+
+Useful Shell Commands:
+  ramstatus    Show Live-RAM & initrd status
+  lspci        Inspect real PC / QEMU PCI hardware
+  run hello.elf / run counter.elf
+  reboot / poweroff
