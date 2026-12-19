@@ -7,10 +7,6 @@
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/marinios-logo.png" alt="MariniOS branding" width="480">
-</p>
-
-<p align="center">
   <img src="docs/screenshots/marinios-desktop.png" alt="MariniOS Desktop" width="960">
 </p>
 
