@@ -93,7 +93,7 @@ typedef struct {
 } GuiWindow;
 
 #define TERM_MAX_LINES  128
-#define TERM_LINE_CAP   84
+#define TERM_LINE_CAP   192
 #define INPUT_CAP       128
 #define CMD_HIST_MAX    12
 #define NOTES_CAP       1536
@@ -526,14 +526,19 @@ static const DockItem g_dock[17] = {
 };
 
 static void draw_marinios_logo(int32_t x, int32_t y, int32_t size) {
-    if (!g_logo_argb || g_logo_w == 0 || g_logo_h == 0) return;
+    if (!g_logo_argb || g_logo_w == 0 || g_logo_h == 0 || size <= 0) return;
     for (int32_t yy = 0; yy < size; ++yy) {
+        int32_t dy = y + yy;
+        if (dy < 0 || (uint64_t)dy >= g_scr_h) continue;
         int32_t sy = (yy * (int32_t)g_logo_h) / size;
         for (int32_t xx = 0; xx < size; ++xx) {
+            int32_t dx = x + xx;
+            if (dx < 0 || (uint64_t)dx >= g_scr_w) continue;
             int32_t sx = (xx * (int32_t)g_logo_w) / size;
-            uint32_t pixel = g_logo_argb[(size_t)sy * g_logo_w + sx];
-            if ((pixel & 0xFF000000u) != 0) {
-                fb_fill_rect((uint32_t)(x + xx), (uint32_t)(y + yy), 1u, 1u, pixel & 0xFFFFFFu);
+            uint32_t pixel = g_logo_argb[(size_t)sy * g_logo_w + (size_t)sx];
+            uint8_t a = (uint8_t)(pixel >> 24);
+            if (a > 16) {
+                fb_fill_rect((uint32_t)dx, (uint32_t)dy, 1u, 1u, pixel & 0xFFFFFFu);
             }
         }
     }
@@ -1204,6 +1209,9 @@ static void draw_topbar_dock_and_launcher(int32_t mx, int32_t my) {
                 (g_start_menu_open || hov_start) ? COL_BTN_HOVER : th_title_act(),
                 th_accent(), 0xFFFFFF);
 
+    /* Compact MariniOS brand emblem in top status bar */
+    draw_marinios_logo(104, 4, 20);
+
     int foc = top_window();
     if (foc >= 0) {
         const char *ft = 0;
@@ -1212,12 +1220,12 @@ static void draw_topbar_dock_and_launcher(int32_t mx, int32_t my) {
         if (ft) {
             char short_ft[19];
             kstrncpy(short_ft, ft, sizeof(short_ft));
-            fb_draw_text_scaled(96, 10, COL_TEXT, 0, 1, 1, short_ft);
+            fb_draw_text_scaled(130, 10, COL_TEXT, 0, 1, 1, short_ft);
         }
     }
 
     /* Running/minimized Ring-3 or extra pills in topbar center */
-    int32_t px = 250;
+    int32_t px = 286;
     int32_t max_px = (int32_t)g_scr_w - 470;
     for (int i = WIN_COUNT; i < TOTAL_WINS && px + 96 < max_px; ++i) {
         UserWinSlot *uw = uwin_get_slot(i - WIN_COUNT);

@@ -8,6 +8,8 @@ typedef struct {
     uint64_t total_bytes;
     uint64_t used_bytes;
     uint64_t free_bytes;
+    uint64_t largest_free;
+    uint64_t free_blocks;
     uint64_t block_count;
     uint64_t alloc_calls;
     uint64_t free_calls;

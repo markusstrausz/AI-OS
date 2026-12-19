@@ -170,9 +170,9 @@ static int ascii_icmp(const char *a, const char *b)
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
-static uint32_t cluster_to_lba(uint32_t cluster)
+static uint64_t cluster_to_lba(uint32_t cluster)
 {
-    return (uint32_t)(g_vol.data_start_lba + (uint64_t)(cluster - 2u) * g_vol.spc);
+    return g_vol.data_start_lba + (uint64_t)(cluster - 2u) * g_vol.spc;
 }
 
 static int read_sec(uint64_t lba, void *buf)
@@ -221,8 +221,11 @@ static int read_cluster(uint32_t cluster, uint8_t *buf)
     uint32_t off = 0;
     while (rem > 0) {
         uint32_t chunk = (rem > 128) ? 128 : rem;
-        if (blk_read(lba + off, chunk, buf + off * 512u) != 0)
+        if (blk_read(lba + off, chunk, buf + off * 512u) != 0) {
+            serial_printf("[FAT32] read_cluster(%u) failed at lba=%llu\n",
+                          cluster, (unsigned long long)(lba + off));
             return -1;
+        }
         off += chunk;
         rem -= chunk;
     }
@@ -238,8 +241,11 @@ static int write_cluster(uint32_t cluster, const uint8_t *buf)
     uint32_t off = 0;
     while (rem > 0) {
         uint32_t chunk = (rem > 128) ? 128 : rem;
-        if (blk_write(lba + off, chunk, buf + off * 512u) != 0)
+        if (blk_write(lba + off, chunk, buf + off * 512u) != 0) {
+            serial_printf("[FAT32] write_cluster(%u) failed at lba=%llu\n",
+                          cluster, (unsigned long long)(lba + off));
             return -1;
+        }
         off += chunk;
         rem -= chunk;
     }
@@ -310,8 +316,12 @@ static uint32_t fat_alloc_cluster(uint32_t prev_cluster)
                 if (fat_set(c, FAT32_EOC_MARK) != 0)
                     return 0;
                 if (prev_cluster >= 2) {
-                    if (fat_set(prev_cluster, c) != 0)
+                    if (fat_set(prev_cluster, c) != 0) {
+                        serial_printf("[FAT32] fat_alloc_cluster: link %u->%u failed, rolling back\n",
+                                      prev_cluster, c);
+                        (void)fat_set(c, 0);
                         return 0;
+                    }
                 }
                 g_vol.alloc_hint = c + 1;
                 /* Zero out newly allocated cluster */
@@ -337,6 +347,10 @@ static void fat_free_chain(uint32_t first_cluster)
         fat_set(c, 0);
         if (c < g_vol.alloc_hint)
             g_vol.alloc_hint = c;
+        if (next == c) {
+            serial_printf("[FAT32] WARN self-loop detected in chain at cluster %u\n", c);
+            break;
+        }
         c = next;
         ++guard;
     }
@@ -487,7 +501,12 @@ static int find_in_dir(uint32_t dir_cluster, const char *target_name,
                 return 0;
             }
         }
-        c = fat_get(c);
+        uint32_t next = fat_get(c);
+        if (next == c) {
+            serial_printf("[FAT32] WARN directory cluster loop at cluster %u\n", c);
+            break;
+        }
+        c = next;
         ++guard;
     }
 

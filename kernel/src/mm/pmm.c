@@ -2,6 +2,7 @@
 #include "../drivers/serial.h"
 #include "../lib/kstring.h"
 #include "../lib/panic.h"
+#include "../lib/sync.h"
 
 static uint8_t *g_bitmap = 0;
 static uint64_t g_bitmap_size = 0;
@@ -10,6 +11,7 @@ static uint64_t g_total_pages = 0;
 static uint64_t g_used_pages = 0;
 static uint64_t g_hhdm_offset = 0;
 static uint64_t g_search_hint = 1;
+static Spinlock g_pmm_lock = {0};
 
 static inline uint64_t align_up(uint64_t val, uint64_t align)
 {
@@ -62,6 +64,8 @@ void pmm_init(const struct limine_memmap_response *memmap, uint64_t hhdm_offset)
     for (uint64_t i = 0; i < memmap->entry_count; ++i) {
         const struct limine_memmap_entry *e = memmap->entries[i];
         if (e->type == LIMINE_MEMMAP_USABLE) {
+            if (e->length > UINT64_MAX - e->base)
+                continue;
             uint64_t top = e->base + e->length;
             if (top > g_highest_addr)
                 g_highest_addr = top;
@@ -134,8 +138,17 @@ void pmm_init(const struct limine_memmap_response *memmap, uint64_t hhdm_offset)
 
 uint64_t pmm_alloc_pages(size_t count)
 {
-    if (count == 0 || g_total_pages - g_used_pages < count)
+    if (count == 0)
         return 0;
+
+    uint64_t flags = spinlock_acquire(&g_pmm_lock);
+    if (g_total_pages - g_used_pages < count) {
+        spinlock_release(&g_pmm_lock, flags);
+        serial_printf("[PMM ] OOM: requested %llu page(s), only %llu free\n",
+                      (unsigned long long)count,
+                      (unsigned long long)(g_total_pages - g_used_pages));
+        return 0;
+    }
 
     uint64_t run_start = 0;
     size_t run_len = 0;
@@ -157,6 +170,7 @@ uint64_t pmm_alloc_pages(size_t count)
                     g_used_pages += count;
                     g_search_hint = run_start + count;
                     uint64_t phys = run_start * PAGE_SIZE;
+                    spinlock_release(&g_pmm_lock, flags);
                     kmemset((void *)(uintptr_t)phys_to_virt(phys), 0, count * PAGE_SIZE);
                     return phys;
                 }
@@ -165,6 +179,9 @@ uint64_t pmm_alloc_pages(size_t count)
             }
         }
     }
+    spinlock_release(&g_pmm_lock, flags);
+    serial_printf("[PMM ] Fragmented OOM: no contiguous run of %llu page(s)\n",
+                  (unsigned long long)count);
     return 0;
 }
 
@@ -175,20 +192,30 @@ uint64_t pmm_alloc_page(void)
 
 void pmm_free_pages(uint64_t phys_addr, size_t count)
 {
-    if (phys_addr == 0 || (phys_addr & (PAGE_SIZE - 1)) != 0 || count == 0)
+    if (phys_addr == 0 || (phys_addr & (PAGE_SIZE - 1)) != 0 || count == 0) {
+        serial_printf("[PMM ] WARN invalid free addr=0x%llx count=%llu\n",
+                      (unsigned long long)phys_addr, (unsigned long long)count);
         return;
+    }
+    uint64_t flags = spinlock_acquire(&g_pmm_lock);
     uint64_t start = phys_addr / PAGE_SIZE;
     for (size_t k = 0; k < count; ++k) {
         uint64_t p = start + k;
-        if (p == 0 || p >= g_total_pages)
+        if (p == 0 || p >= g_total_pages) {
+            serial_printf("[PMM ] WARN out-of-range free page=%llu\n", (unsigned long long)p);
             break;
+        }
         if (bitmap_test(p)) {
             bitmap_clear(p);
             --g_used_pages;
+        } else {
+            serial_printf("[PMM ] WARN double-free page phys=0x%llx\n",
+                          (unsigned long long)(p * PAGE_SIZE));
         }
     }
     if (start < g_search_hint)
         g_search_hint = start;
+    spinlock_release(&g_pmm_lock, flags);
 }
 
 void pmm_free_page(uint64_t phys_addr)
