@@ -131,8 +131,7 @@ static uint32_t hex_char_to_int(char c) {
 }
 
 /* Helper for future color parsing - kept for future use */
-static uint32_t parse_hex_byte(const char *hex);
-static uint32_t parse_hex_byte(const char *hex) __attribute__((unused)) {
+static __attribute__((unused)) uint32_t parse_hex_byte(const char *hex) {
     return (hex_char_to_int(hex[0]) << 4) | hex_char_to_int(hex[1]);
 }
 

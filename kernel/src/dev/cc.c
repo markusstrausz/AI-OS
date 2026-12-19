@@ -245,15 +245,35 @@ static void skip_ws_comments(CC *c)
                 while (*c->p == ' ' || *c->p == '\t') c->p++;
                 int neg = 0;
                 if (*c->p == '-') { neg = 1; c->p++; }
-                if (*c->p >= '0' && *c->p <= '9' && c->def_cnt < CC_MAX_DEFS) {
+                if (*c->p >= '0' && *c->p <= '9') {
                     int64_t val = 0;
-                    while (*c->p >= '0' && *c->p <= '9') {
-                        val = val * 10 + (*c->p - '0');
-                        c->p++;
+                    if (c->p[0] == '0' && (c->p[1] == 'x' || c->p[1] == 'X')) {
+                        c->p += 2;
+                        while ((*c->p >= '0' && *c->p <= '9') || (*c->p >= 'a' && *c->p <= 'f') || (*c->p >= 'A' && *c->p <= 'F')) {
+                            char d = *c->p++;
+                            int dig = (d <= '9') ? (d - '0') : ((d <= 'F') ? (d - 'A' + 10) : (d - 'a' + 10));
+                            val = (val << 4) | dig;
+                        }
+                    } else {
+                        while (*c->p >= '0' && *c->p <= '9') {
+                            val = val * 10 + (*c->p - '0');
+                            c->p++;
+                        }
                     }
-                    kstrncpy(c->defs[c->def_cnt].name, dname, 32);
-                    c->defs[c->def_cnt].val = neg ? -val : val;
-                    c->def_cnt++;
+                    int64_t final_val = neg ? -val : val;
+                    int updated = 0;
+                    for (int di = 0; di < c->def_cnt; ++di) {
+                        if (kstrcmp(c->defs[di].name, dname) == 0) {
+                            c->defs[di].val = final_val;
+                            updated = 1;
+                            break;
+                        }
+                    }
+                    if (!updated && c->def_cnt < CC_MAX_DEFS) {
+                        kstrncpy(c->defs[c->def_cnt].name, dname, 32);
+                        c->defs[c->def_cnt].val = final_val;
+                        c->def_cnt++;
+                    }
                 }
             }
             while (*c->p && *c->p != '\n') c->p++;
@@ -1335,23 +1355,110 @@ static void parse_top_level(CC *c)
     }
 }
 
+#define CC_PP_CAP 32768
+
+static int cc_expand_includes(const char *src, char *out, size_t cap, size_t *pos,
+                              int depth, char *diag_out, size_t diag_cap)
+{
+    if (depth > 4) {
+        if (diag_out) ksnprintf(diag_out, diag_cap, "Preprocessor: #include depth limit (>4) exceeded");
+        return -1;
+    }
+    const char *p = src;
+    int line_no = 1;
+    while (*p) {
+        const char *line_start = p;
+        const char *ws = p;
+        while (*ws == ' ' || *ws == '\t') ++ws;
+        if (*ws == '#' && kstrncmp(ws + 1, "include", 7) == 0 && (ws[8] == ' ' || ws[8] == '\t' || ws[8] == '"')) {
+            const char *q = ws + 8;
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q == '"') {
+                ++q;
+                char inc_name[128];
+                size_t ni = 0;
+                while (*q && *q != '"' && *q != '\n' && ni + 1 < sizeof(inc_name))
+                    inc_name[ni++] = *q++;
+                inc_name[ni] = '\0';
+                while (*p && *p != '\n') ++p;
+                if (*p == '\n') { ++p; ++line_no; }
+
+                char path_try[160];
+                const void *idata = 0;
+                size_t isz = 0;
+                int found = 0;
+                if (inc_name[0] == '/') {
+                    if (vfs_read_file(inc_name, &idata, &isz) == 0 && idata) found = 1;
+                } else {
+                    ksnprintf(path_try, sizeof(path_try), "/home/%s", inc_name);
+                    if (vfs_read_file(path_try, &idata, &isz) == 0 && idata) {
+                        found = 1;
+                    } else {
+                        ksnprintf(path_try, sizeof(path_try), "/include/%s", inc_name);
+                        if (vfs_read_file(path_try, &idata, &isz) == 0 && idata) found = 1;
+                    }
+                }
+                if (!found) {
+                    if (diag_out) ksnprintf(diag_out, diag_cap, "Line %d: cannot open include '%s'", line_no - 1, inc_name);
+                    return -1;
+                }
+                char *ibuf = (char *)kmalloc(isz + 1);
+                if (!ibuf) {
+                    if (diag_out) kstrncpy(diag_out, "Preprocessor: out of heap memory", diag_cap);
+                    return -1;
+                }
+                kmemcpy(ibuf, idata, isz);
+                ibuf[isz] = '\0';
+                int rc = cc_expand_includes(ibuf, out, cap, pos, depth + 1, diag_out, diag_cap);
+                kfree(ibuf);
+                if (rc != 0) return -1;
+                if (*pos + 1 < cap) out[(*pos)++] = '\n';
+                continue;
+            }
+        }
+        p = line_start;
+        while (*p) {
+            if (*pos + 1 >= cap) {
+                if (diag_out) kstrncpy(diag_out, "Preprocessor: expanded source too large (>32 KiB)", diag_cap);
+                return -1;
+            }
+            char ch = *p++;
+            out[(*pos)++] = ch;
+            if (ch == '\n') { ++line_no; break; }
+        }
+    }
+    out[*pos] = '\0';
+    return 0;
+}
+
 int cc_compile_source(const char *src, const char *out_vfs_path,
                       char *diag_out, size_t diag_cap)
 {
     if (!src || !out_vfs_path)
         return -1;
 
+    char *pp_src = (char *)kmalloc(CC_PP_CAP);
+    if (!pp_src) {
+        if (diag_out) kstrncpy(diag_out, "Out of heap memory", diag_cap);
+        return -1;
+    }
+    size_t pp_pos = 0;
+    if (cc_expand_includes(src, pp_src, CC_PP_CAP, &pp_pos, 0, diag_out, diag_cap) != 0) {
+        kfree(pp_src);
+        return -2;
+    }
+
     CC *c = (CC *)kcalloc(1, sizeof(CC));
     uint8_t *elf = (uint8_t *)kcalloc(1, 0x4000); /* 16 KiB ELF layout */
     if (!c || !elf) {
-        kfree(c); kfree(elf);
+        kfree(pp_src); kfree(c); kfree(elf);
         if (diag_out) kstrncpy(diag_out, "Out of heap memory", diag_cap);
         return -1;
     }
 
     c->code   = elf + ELF_HDR_SZ;
     c->rodata = elf + 0x2000; /* Page at 0x402000 */
-    c->p      = src;
+    c->p      = pp_src;
     c->line   = 1;
 
     /* _start at ELF_VBASE + ELF_HDR_SZ (code_off 0): call main; mov rdi, rax; mov eax, 60; int 0x80 */
@@ -1387,7 +1494,7 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
 
     if (c->had_err) {
         if (diag_out) kstrncpy(diag_out, c->err_msg, diag_cap);
-        kfree(c); kfree(elf);
+        kfree(pp_src); kfree(c); kfree(elf);
         return -2;
     }
 
@@ -1422,7 +1529,7 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
     int wrc = vfs_write_file(out_vfs_path, elf, filesz);
     if (wrc != 0) {
         if (diag_out) ksnprintf(diag_out, diag_cap, "Failed writing %s", out_vfs_path);
-        kfree(c); kfree(elf);
+        kfree(pp_src); kfree(c); kfree(elf);
         return -3;
     }
 
@@ -1430,6 +1537,7 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
         ksnprintf(diag_out, diag_cap, "OK: compiled -> %s (%u B text, %u B ELF)",
                   out_vfs_path, c->code_len, filesz);
     }
+    kfree(pp_src);
     kfree(c);
     kfree(elf);
     return 0;

@@ -201,9 +201,76 @@ static uint32_t          g_dhcp_gw       = 0;
 static uint32_t          g_dhcp_dns      = 0;
 
 /* DNS state */
-static volatile int      g_dns_got = 0;
+static volatile int      g_dns_got = 0; /* 0=wait, 1=ok, -1=error */
 static uint16_t          g_dns_wait_id = 0;
 static uint32_t          g_dns_result_ip = 0;
+
+typedef struct {
+    int      used;
+    uint8_t  proto;    /* 0=any, 1=ICMP, 6=TCP, 17=UDP */
+    uint8_t  action;   /* NET_FW_ACTION_ALLOW / NET_FW_ACTION_DROP */
+    uint16_t dst_port; /* 0=any */
+    uint32_t src_ip;
+    uint32_t src_mask; /* 0=any */
+} FwRule;
+
+static FwRule       g_fw_rules[NET_FW_MAX_RULES];
+static NetDiagStats g_net_diag;
+static Spinlock     g_fw_lock = {0};
+
+static int fw_check_inbound(uint8_t proto, uint32_t src_ip, uint16_t dst_port)
+{
+    uint64_t fl = spinlock_acquire(&g_fw_lock);
+    for (int i = 0; i < NET_FW_MAX_RULES; ++i) {
+        const FwRule *r = &g_fw_rules[i];
+        if (!r->used) continue;
+        if (r->proto != 0 && r->proto != proto) continue;
+        if (r->src_mask != 0 && (src_ip & r->src_mask) != (r->src_ip & r->src_mask)) continue;
+        if (r->dst_port != 0 && r->dst_port != dst_port) continue;
+        int action = r->action;
+        if (action == NET_FW_ACTION_DROP) ++g_net_diag.fw_dropped;
+        else ++g_net_diag.fw_allowed;
+        spinlock_release(&g_fw_lock, fl);
+        return action;
+    }
+    ++g_net_diag.fw_allowed;
+    spinlock_release(&g_fw_lock, fl);
+    return NET_FW_ACTION_ALLOW;
+}
+
+int net_fw_add_rule(uint8_t proto, uint32_t src_ip, uint32_t src_mask, uint16_t dst_port, uint8_t action)
+{
+    uint64_t fl = spinlock_acquire(&g_fw_lock);
+    for (int i = 0; i < NET_FW_MAX_RULES; ++i) {
+        if (!g_fw_rules[i].used) {
+            g_fw_rules[i].used     = 1;
+            g_fw_rules[i].proto    = proto;
+            g_fw_rules[i].action   = action ? NET_FW_ACTION_DROP : NET_FW_ACTION_ALLOW;
+            g_fw_rules[i].dst_port = dst_port;
+            g_fw_rules[i].src_ip   = src_ip;
+            g_fw_rules[i].src_mask = src_mask;
+            spinlock_release(&g_fw_lock, fl);
+            return i;
+        }
+    }
+    spinlock_release(&g_fw_lock, fl);
+    return -1;
+}
+
+void net_fw_clear(void)
+{
+    uint64_t fl = spinlock_acquire(&g_fw_lock);
+    kmemset(g_fw_rules, 0, sizeof(g_fw_rules));
+    spinlock_release(&g_fw_lock, fl);
+}
+
+void net_get_diag(NetDiagStats *out)
+{
+    if (!out) return;
+    uint64_t fl = spinlock_acquire(&g_fw_lock);
+    *out = g_net_diag;
+    spinlock_release(&g_fw_lock, fl);
+}
 
 /* NTP state */
 static volatile int      g_ntp_got = 0;
@@ -231,6 +298,7 @@ typedef struct {
     uint16_t          dst_port;
     uint32_t          snd_nxt;
     volatile uint32_t snd_una;
+    volatile uint16_t snd_wnd;
     uint32_t          rcv_nxt;
     uint8_t          *rx_buf;
     size_t            rx_head;
@@ -378,9 +446,17 @@ static int send_udp(uint32_t src_ip, uint32_t dst_ip, const uint8_t *dst_mac_opt
 
 static void handle_tcp_rx(uint32_t src_ip, const uint8_t *seg, size_t len);
 
-static int send_tcp_seg(uint32_t dst_ip, const uint8_t dst_mac[6], uint16_t src_port,
-                        uint16_t dst_port, uint32_t seq, uint32_t ack, uint8_t flags,
-                        const void *payload, uint16_t plen)
+static uint16_t sock_rcv_wnd(const TcpSocket *s)
+{
+    if (!s || !s->rx_buf) return 8192;
+    size_t avail = (s->rx_count < TCP_RX_CAP) ? (TCP_RX_CAP - s->rx_count) : 0;
+    if (avail > 65535u) avail = 65535u;
+    return (uint16_t)avail;
+}
+
+static int send_tcp_seg_w(uint32_t dst_ip, const uint8_t dst_mac[6], uint16_t src_port,
+                          uint16_t dst_port, uint32_t seq, uint32_t ack, uint8_t flags,
+                          uint16_t window, const void *payload, uint16_t plen)
 {
     if (sizeof(EthHdr) + sizeof(Ipv4Hdr) + sizeof(TcpHdr) + plen > 1514)
         return -1;
@@ -413,7 +489,7 @@ static int send_tcp_seg(uint32_t dst_ip, const uint8_t dst_mac[6], uint16_t src_
     tcp->ack      = bswap32(ack);
     tcp->data_off = (sizeof(TcpHdr) / 4u) << 4;
     tcp->flags    = flags;
-    tcp->window   = bswap16(8192);
+    tcp->window   = bswap16(window);
     if (plen > 0 && payload)
         kmemcpy(pay, payload, plen);
     tcp->csum = tcp_udp_csum(ip->src_ip, ip->dst_ip, IP_PROTO_TCP, tcp, tcp_len);
@@ -424,6 +500,13 @@ static int send_tcp_seg(uint32_t dst_ip, const uint8_t dst_mac[6], uint16_t src_
     }
 
     return nic_send(pkt, (uint16_t)(sizeof(EthHdr) + sizeof(Ipv4Hdr) + tcp_len));
+}
+
+static int send_tcp_seg(uint32_t dst_ip, const uint8_t dst_mac[6], uint16_t src_port,
+                        uint16_t dst_port, uint32_t seq, uint32_t ack, uint8_t flags,
+                        const void *payload, uint16_t plen)
+{
+    return send_tcp_seg_w(dst_ip, dst_mac, src_port, dst_port, seq, ack, flags, 8192, payload, plen);
 }
 
 static void handle_arp(const uint8_t *payload, size_t len)
@@ -531,12 +614,19 @@ static void handle_dns_rx(const uint8_t *pkt, size_t len)
     uint16_t id = (uint16_t)((pkt[0] << 8) | pkt[1]);
     if (id != g_dns_wait_id) return;
 
+    uint8_t rcode = (uint8_t)(pkt[3] & 0x0Fu);
+    if (rcode != 0) {
+        g_dns_got = -1;
+        return;
+    }
+
     uint16_t qdcount = (uint16_t)((pkt[4] << 8) | pkt[5]);
     uint16_t ancount = (uint16_t)((pkt[6] << 8) | pkt[7]);
     size_t off = 12;
 
     for (uint16_t q = 0; q < qdcount && off < len; ++q) {
         off = skip_dns_name(pkt, len, off);
+        if (off + 4 > len) { g_dns_got = -1; return; }
         off += 4;
     }
 
@@ -558,6 +648,7 @@ static void handle_dns_rx(const uint8_t *pkt, size_t len)
         }
         off += rdlen;
     }
+    g_dns_got = -1;
 }
 
 static void handle_tcp_rx(uint32_t src_ip, const uint8_t *seg, size_t len)
@@ -632,6 +723,10 @@ static void handle_tcp_rx(uint32_t src_ip, const uint8_t *seg, size_t len)
 
     if (!s) return;
 
+    uint16_t peer_win = bswap16(tcp->window);
+    if (peer_win > 0)
+        s->snd_wnd = peer_win;
+
     if (flags & TCP_ACK) {
         if ((int32_t)(ack - s->snd_una) > 0 && (int32_t)(s->snd_nxt - ack) >= 0)
             s->snd_una = ack;
@@ -672,15 +767,15 @@ static void handle_tcp_rx(uint32_t src_ip, const uint8_t *seg, size_t len)
             s->rcv_nxt += (uint32_t)copy;
             uint8_t dmac[6];
             if (resolve_mac(s->dst_ip, dmac) == 0) {
-                send_tcp_seg(s->dst_ip, dmac, s->src_port, s->dst_port,
-                             s->snd_nxt, s->rcv_nxt, TCP_ACK, 0, 0);
+                send_tcp_seg_w(s->dst_ip, dmac, s->src_port, s->dst_port,
+                               s->snd_nxt, s->rcv_nxt, TCP_ACK, sock_rcv_wnd(s), 0, 0);
             }
         } else if (plen > 0 && (int32_t)(seq - s->rcv_nxt) < 0) {
             /* Duplicate segment: re-ACK current rcv_nxt */
             uint8_t dmac[6];
             if (resolve_mac(s->dst_ip, dmac) == 0) {
-                send_tcp_seg(s->dst_ip, dmac, s->src_port, s->dst_port,
-                             s->snd_nxt, s->rcv_nxt, TCP_ACK, 0, 0);
+                send_tcp_seg_w(s->dst_ip, dmac, s->src_port, s->dst_port,
+                               s->snd_nxt, s->rcv_nxt, TCP_ACK, sock_rcv_wnd(s), 0, 0);
             }
         }
         if (flags & TCP_FIN) {
@@ -689,8 +784,8 @@ static void handle_tcp_rx(uint32_t src_ip, const uint8_t *seg, size_t len)
             s->fin_seen = 1;
             uint8_t dmac[6];
             if (resolve_mac(s->dst_ip, dmac) == 0) {
-                send_tcp_seg(s->dst_ip, dmac, s->src_port, s->dst_port,
-                             s->snd_nxt, s->rcv_nxt, TCP_ACK, 0, 0);
+                send_tcp_seg_w(s->dst_ip, dmac, s->src_port, s->dst_port,
+                               s->snd_nxt, s->rcv_nxt, TCP_ACK, sock_rcv_wnd(s), 0, 0);
             }
         }
     }
@@ -701,15 +796,31 @@ static void handle_ipv4(const uint8_t *frame, const uint8_t *payload, size_t len
     if (len < sizeof(Ipv4Hdr))
         return;
     const Ipv4Hdr *ip = (const Ipv4Hdr *)payload;
+    if ((ip->ver_ihl >> 4) != 4u)
+        return;
     uint8_t ihl = (uint8_t)((ip->ver_ihl & 0x0Fu) * 4u);
     uint16_t tot = bswap16(ip->total_len);
     if (ihl < 20 || ihl > len)
         return;
+    if (ip->hdr_csum != 0 && inet_csum(ip, ihl) != 0) {
+        ++g_net_diag.ip_bad_csum;
+        return;
+    }
     if (tot < len && tot >= ihl)
         len = tot;
 
     const EthHdr *rx_eth = (const EthHdr *)frame;
     uint32_t src_ip = bswap32(ip->src_ip);
+    uint16_t fw_dport = 0;
+    if (ip->proto == IP_PROTO_TCP && len >= ihl + sizeof(TcpHdr)) {
+        const TcpHdr *ftcp = (const TcpHdr *)(payload + ihl);
+        fw_dport = bswap16(ftcp->dst_port);
+    } else if (ip->proto == IP_PROTO_UDP && len >= ihl + sizeof(UdpHdr)) {
+        const UdpHdr *fudp = (const UdpHdr *)(payload + ihl);
+        fw_dport = bswap16(fudp->dst_port);
+    }
+    if (fw_check_inbound(ip->proto, src_ip, fw_dport) == NET_FW_ACTION_DROP)
+        return;
     arp_learn(src_ip, rx_eth->src);
 
     if (ip->proto == IP_PROTO_ICMP && len >= ihl + sizeof(IcmpHdr)) {
@@ -1050,19 +1161,33 @@ int net_dns_resolve(const char *hostname, uint32_t *ip_out)
     g_dns_wait_id   = qid;
     g_dns_got       = 0;
     g_dns_result_ip = 0;
+    ++g_net_diag.dns_queries;
 
-    if (send_udp(g_my_ip, g_dns_ip, 0, (uint16_t)(49000u + (qid & 0xFFu)), 53, q, (uint16_t)pos) != 0)
+    uint16_t sport = (uint16_t)(49000u + (qid & 0xFFu));
+    if (send_udp(g_my_ip, g_dns_ip, 0, sport, 53, q, (uint16_t)pos) != 0) {
+        ++g_net_diag.dns_failures;
         return -2;
+    }
 
     uint64_t t0 = timer_uptime_ms();
-    while (timer_uptime_ms() - t0 < 2000) {
+    int retried = 0;
+    while (timer_uptime_ms() - t0 < 2200) {
         net_poll();
-        if (g_dns_got) {
+        if (g_dns_got == 1) {
             *ip_out = g_dns_result_ip;
             return 0;
         }
+        if (g_dns_got < 0) {
+            ++g_net_diag.dns_failures;
+            return -4;
+        }
+        if (!retried && timer_uptime_ms() - t0 >= 800) {
+            (void)send_udp(g_my_ip, g_dns_ip, 0, sport, 53, q, (uint16_t)pos);
+            retried = 1;
+        }
         __asm__ volatile("pause");
     }
+    ++g_net_diag.dns_failures;
     return -3;
 }
 
@@ -1155,6 +1280,7 @@ int net_tcp_connect(uint32_t dst_ip, uint16_t dst_port, uint32_t timeout_ms)
     s->dst_port      = dst_port;
     s->snd_nxt       = seq + 1u;
     s->snd_una       = seq;
+    s->snd_wnd       = 8192;
     s->rx_buf        = rx;
     s->listen_parent = -1;
     spinlock_release(&g_tcp_lock, fl);
@@ -1245,20 +1371,34 @@ int net_tcp_send(int sock, const void *data, size_t len)
     while (sent < len) {
         if (s->rst_seen || s->state == TCP_CLOSED)
             return sent ? (int)sent : -1;
-        uint16_t chunk = (uint16_t)((len - sent > 1200u) ? 1200u : (len - sent));
+        size_t max_seg = 1200u;
+        if (s->snd_wnd > 0 && s->snd_wnd < max_seg)
+            max_seg = s->snd_wnd;
+        uint16_t chunk = (uint16_t)((len - sent > max_seg) ? max_seg : (len - sent));
         uint32_t seg_seq = s->snd_nxt;
         uint32_t target_ack = seg_seq + chunk;
         s->snd_nxt = target_ack;
 
         uint64_t t0 = timer_uptime_ms();
         uint64_t last_tx = 0;
+        uint64_t rto_ms = 250;
+        int attempts = 0;
         while ((int32_t)(s->snd_una - target_ack) < 0 && !s->rst_seen && s->state != TCP_CLOSED) {
             uint64_t now = timer_uptime_ms();
-            if (last_tx == 0 || now - last_tx >= 500) {
-                if (now - t0 >= 3000) return sent ? (int)sent : -1;
-                (void)send_tcp_seg(s->dst_ip, dst_mac, s->src_port, s->dst_port,
-                                   seg_seq, s->rcv_nxt, TCP_PSH | TCP_ACK, p + sent, chunk);
+            if (last_tx == 0 || now - last_tx >= rto_ms) {
+                if (attempts >= 5 || now - t0 >= 5000) {
+                    s->snd_nxt = seg_seq; /* Restore sequence number on unacked timeout */
+                    return sent ? (int)sent : -1;
+                }
+                if (attempts > 0) {
+                    ++g_net_diag.tcp_retransmits;
+                    if (rto_ms < 2000) rto_ms *= 2;
+                }
+                (void)send_tcp_seg_w(s->dst_ip, dst_mac, s->src_port, s->dst_port,
+                                     seg_seq, s->rcv_nxt, TCP_PSH | TCP_ACK,
+                                     sock_rcv_wnd(s), p + sent, chunk);
                 last_tx = now;
+                ++attempts;
             }
             net_poll();
             __asm__ volatile("pause");

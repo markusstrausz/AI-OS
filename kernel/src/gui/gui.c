@@ -531,16 +531,35 @@ static void draw_marinios_logo(int32_t x, int32_t y, int32_t size) {
         int32_t dy = y + yy;
         if (dy < 0 || (uint64_t)dy >= g_scr_h) continue;
         int32_t sy = (yy * (int32_t)g_logo_h) / size;
+        const uint32_t *row = g_logo_argb + (size_t)sy * g_logo_w;
+        int32_t run_x = 0;
+        uint32_t run_w = 0;
+        uint32_t run_col = 0;
         for (int32_t xx = 0; xx < size; ++xx) {
             int32_t dx = x + xx;
-            if (dx < 0 || (uint64_t)dx >= g_scr_w) continue;
+            if (dx < 0 || (uint64_t)dx >= g_scr_w) {
+                if (run_w > 0) { fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col); run_w = 0; }
+                continue;
+            }
             int32_t sx = (xx * (int32_t)g_logo_w) / size;
-            uint32_t pixel = g_logo_argb[(size_t)sy * g_logo_w + (size_t)sx];
+            uint32_t pixel = row[sx];
             uint8_t a = (uint8_t)(pixel >> 24);
             if (a > 16) {
-                fb_fill_rect((uint32_t)dx, (uint32_t)dy, 1u, 1u, pixel & 0xFFFFFFu);
+                uint32_t rgb = pixel & 0xFFFFFFu;
+                if (run_w > 0 && rgb == run_col) {
+                    ++run_w;
+                } else {
+                    if (run_w > 0) fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col);
+                    run_x = dx;
+                    run_w = 1u;
+                    run_col = rgb;
+                }
+            } else if (run_w > 0) {
+                fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col);
+                run_w = 0;
             }
         }
+        if (run_w > 0) fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col);
     }
 }
 
