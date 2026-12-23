@@ -1,3 +1,39 @@
 [submodule "limine"]
 	path = limine
 	url = https://github.com/limine-bootloader/limine.git
+[submodule "third_party/deps/buildsystem"]
+	path = third_party/deps/buildsystem
+	url = https://github.com/netsurf-browser/buildsystem.git
+[submodule "third_party/deps/libcss"]
+	path = third_party/deps/libcss
+	url = https://github.com/netsurf-browser/libcss.git
+[submodule "third_party/deps/libdom"]
+	path = third_party/deps/libdom
+	url = https://github.com/netsurf-browser/libdom.git
+[submodule "third_party/deps/libhubbub"]
+	path = third_party/deps/libhubbub
+	url = https://github.com/netsurf-browser/libhubbub.git
+[submodule "third_party/deps/libnsbmp"]
+	path = third_party/deps/libnsbmp
+	url = https://github.com/netsurf-browser/libnsbmp.git
+[submodule "third_party/deps/libnsfb"]
+	path = third_party/deps/libnsfb
+	url = https://github.com/netsurf-browser/libnsfb.git
+[submodule "third_party/deps/libnsgif"]
+	path = third_party/deps/libnsgif
+	url = https://github.com/netsurf-browser/libnsgif.git
+[submodule "third_party/deps/libnsutils"]
+	path = third_party/deps/libnsutils
+	url = https://github.com/netsurf-browser/libnsutils.git
+[submodule "third_party/deps/libparserutils"]
+	path = third_party/deps/libparserutils
+	url = https://github.com/netsurf-browser/libparserutils.git
+[submodule "third_party/deps/libwapcaplet"]
+	path = third_party/deps/libwapcaplet
+	url = https://github.com/netsurf-browser/libwapcaplet.git
+[submodule "third_party/deps/nsgenbind"]
+	path = third_party/deps/nsgenbind
+	url = https://github.com/netsurf-browser/nsgenbind.git
+[submodule "third_party/netsurf"]
+	path = third_party/netsurf
+	url = https://github.com/netsurf-browser/netsurf.git
