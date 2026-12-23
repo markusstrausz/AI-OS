@@ -154,6 +154,22 @@ void pci_enable_bus_master(const PciDevice *dev)
     pci_cfg_write16(dev->bus, dev->slot, dev->func, 0x04, cmd);
 }
 
+void pci_disable_bus_master(const PciDevice *dev)
+{
+    if (!dev) return;
+    uint16_t cmd = pci_cfg_read16(dev->bus, dev->slot, dev->func, 0x04);
+    cmd &= (uint16_t)~0x0004u;
+    pci_cfg_write16(dev->bus, dev->slot, dev->func, 0x04, cmd);
+}
+
+void pci_enable_memory_space(const PciDevice *dev)
+{
+    if (!dev) return;
+    uint16_t cmd = pci_cfg_read16(dev->bus, dev->slot, dev->func, 0x04);
+    cmd |= 0x0002u;
+    pci_cfg_write16(dev->bus, dev->slot, dev->func, 0x04, cmd);
+}
+
 const char *pci_vendor_name(uint16_t vid)
 {
     switch (vid) {

@@ -30,6 +30,8 @@ void     pci_cfg_write16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset
 
 uint64_t pci_get_bar(const PciDevice *dev, int bar_idx, int *is_io_out);
 void     pci_enable_bus_master(const PciDevice *dev);
+void     pci_disable_bus_master(const PciDevice *dev);
+void     pci_enable_memory_space(const PciDevice *dev);
 
 const char *pci_vendor_name(uint16_t vid);
 const char *pci_class_name(uint8_t cls, uint8_t sub, uint8_t prog_if);
