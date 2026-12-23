@@ -71,19 +71,19 @@ void pci_scan(void)
 {
     g_pci_count = 0;
 
-    for (uint16_t bus = 0; bus < 256; ++bus) {
+    for (uint8_t bus = 0; bus < 8; ++bus) {
         for (uint8_t slot = 0; slot < 32; ++slot) {
-            uint32_t id0 = pci_cfg_read32((uint8_t)bus, slot, 0, 0x00);
+            uint32_t id0 = pci_cfg_read32(bus, slot, 0, 0x00);
             if ((id0 & 0xFFFFu) == 0xFFFFu)
                 continue;
 
-            record_func((uint8_t)bus, slot, 0, id0);
-            uint32_t hdr0 = pci_cfg_read32((uint8_t)bus, slot, 0, 0x0C);
+            record_func(bus, slot, 0, id0);
+            uint32_t hdr0 = pci_cfg_read32(bus, slot, 0, 0x0C);
             if ((hdr0 >> 16) & 0x80u) {
                 for (uint8_t func = 1; func < 8; ++func) {
-                    uint32_t idf = pci_cfg_read32((uint8_t)bus, slot, func, 0x00);
+                    uint32_t idf = pci_cfg_read32(bus, slot, func, 0x00);
                     if ((idf & 0xFFFFu) != 0xFFFFu)
-                        record_func((uint8_t)bus, slot, func, idf);
+                        record_func(bus, slot, func, idf);
                 }
             }
         }

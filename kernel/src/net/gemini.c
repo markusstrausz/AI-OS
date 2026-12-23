@@ -79,16 +79,12 @@ int gemini_ask(const char *prompt, const char *code_ctx_opt, char *reply_out, si
 
     static char payload[4096];
     size_t pos = 0;
-    const char *prefix;
-    if (g_api_key[0] != '\0') {
-        prefix = "{\"api_key\":\"";
-        while (*prefix && pos + 1 < sizeof(payload)) payload[pos++] = *prefix++;
-        pos = append_json_escaped(payload, sizeof(payload), pos, g_api_key);
-        prefix = "\",\"contents\":[{\"parts\":[{\"text\":\"";
-    } else {
-        prefix = "{\"contents\":[{\"parts\":[{\"text\":\"";
-    }
+    const char *prefix = "{\"api_key\":\"";
     while (*prefix && pos + 1 < sizeof(payload)) payload[pos++] = *prefix++;
+    pos = append_json_escaped(payload, sizeof(payload), pos, g_api_key);
+
+    const char *mid = "\",\"contents\":[{\"parts\":[{\"text\":\"";
+    while (*mid && pos + 1 < sizeof(payload)) payload[pos++] = *mid++;
     pos = append_json_escaped(payload, sizeof(payload), pos, prompt);
 
     if (code_ctx_opt && code_ctx_opt[0]) {

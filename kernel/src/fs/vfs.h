@@ -15,9 +15,6 @@ typedef enum {
 typedef struct VfsNode {
     char            name[VFS_MAX_NAME];
     VfsType         type;
-    uint16_t        mode;   /* POSIX-style permissions (e.g. 0755 dir, 0644 file) */
-    uint16_t        uid;
-    uint16_t        gid;
     uint8_t        *data;
     size_t          size;
     size_t          capacity;

@@ -22,7 +22,6 @@ void ps2_set_bounds(int32_t screen_width, int32_t screen_height);
 
 int  ps2_has_key(void);
 char ps2_getchar(void);
-void ps2_poll_repeat(void);
 uint64_t ps2_key_irqs(void);
 void ps2_inject_key(char ch);
 

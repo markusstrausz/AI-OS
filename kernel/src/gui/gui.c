@@ -18,7 +18,6 @@
 #include "fs/tar.h"
 #include "fs/vfs.h"
 #include "lib/kstring.h"
-#include "lib/png.h"
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "net/net.h"
@@ -29,9 +28,6 @@
 
 #include <stddef.h>
 #include <stdint.h>
-
-extern const uint8_t embedded_marinios_logo[];
-extern const uint64_t embedded_marinios_logo_size;
 
 #define TOPBAR_H    28
 #define DOCK_H      50
@@ -93,7 +89,7 @@ typedef struct {
 } GuiWindow;
 
 #define TERM_MAX_LINES  128
-#define TERM_LINE_CAP   192
+#define TERM_LINE_CAP   84
 #define INPUT_CAP       128
 #define CMD_HIST_MAX    12
 #define NOTES_CAP       1536
@@ -106,9 +102,6 @@ static uint64_t g_mon_last_tick = 0;
 
 static uint64_t g_scr_w = 1280;
 static uint64_t g_scr_h = 800;
-static uint32_t *g_logo_argb;
-static uint32_t g_logo_w;
-static uint32_t g_logo_h;
 
 static void save_os_cfg(void) {
     OsConfig cfg;
@@ -525,56 +518,13 @@ static const DockItem g_dock[17] = {
     { "Display",  ICO_HW,      0x60A5FA, WIN_HW }
 };
 
-static void draw_marinios_logo(int32_t x, int32_t y, int32_t size) {
-    if (!g_logo_argb || g_logo_w == 0 || g_logo_h == 0 || size <= 0) return;
-    for (int32_t yy = 0; yy < size; ++yy) {
-        int32_t dy = y + yy;
-        if (dy < 0 || (uint64_t)dy >= g_scr_h) continue;
-        int32_t sy = (yy * (int32_t)g_logo_h) / size;
-        const uint32_t *row = g_logo_argb + (size_t)sy * g_logo_w;
-        int32_t run_x = 0;
-        uint32_t run_w = 0;
-        uint32_t run_col = 0;
-        for (int32_t xx = 0; xx < size; ++xx) {
-            int32_t dx = x + xx;
-            if (dx < 0 || (uint64_t)dx >= g_scr_w) {
-                if (run_w > 0) { fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col); run_w = 0; }
-                continue;
-            }
-            int32_t sx = (xx * (int32_t)g_logo_w) / size;
-            uint32_t pixel = row[sx];
-            uint8_t a = (uint8_t)(pixel >> 24);
-            if (a > 16) {
-                uint32_t rgb = pixel & 0xFFFFFFu;
-                if (run_w > 0 && rgb == run_col) {
-                    ++run_w;
-                } else {
-                    if (run_w > 0) fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col);
-                    run_x = dx;
-                    run_w = 1u;
-                    run_col = rgb;
-                }
-            } else if (run_w > 0) {
-                fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col);
-                run_w = 0;
-            }
-        }
-        if (run_w > 0) fb_fill_rect((uint32_t)run_x, (uint32_t)dy, run_w, 1u, run_col);
-    }
-}
-
 static void draw_desktop(int32_t mx, int32_t my) {
     fb_draw_wallpaper(g_theme_id);
 
-    /* MariniOS branding */
-    int32_t logo_size = (g_scr_h >= 800) ? 112 : 80;
-    int32_t bx = (int32_t)g_scr_w - logo_size - 18;
-    int32_t by = TOPBAR_H + 10;
-    fb_fill_round_rect_alpha(bx - 8, by - 8, logo_size + 16, logo_size + 48, 12, th_glass_bar(), 150);
-    draw_marinios_logo(bx, by, logo_size);
-    int32_t label_w = (int32_t)kstrlen("MariniOS Prism") * 8;
-    fb_draw_text_scaled((uint32_t)(bx + (logo_size - label_w) / 2), (uint32_t)(by + logo_size + 8),
-                        COL_TEXT, 0, 1, 1, "MariniOS Prism");
+    /* Subtle top-right brand badge */
+    int32_t bx = (int32_t)g_scr_w - 246;
+    fb_fill_round_rect_alpha(bx, TOPBAR_H + 10, 234, 26, 8, th_glass_bar(), 150);
+    fb_draw_text_scaled((uint32_t)(bx + 12), (uint32_t)(TOPBAR_H + 19), th_accent(), 0, 1, 1, "MariniOS Prism // x86-64");
 
     /* Clean left-column desktop shortcuts (6 key apps) */
     static const int desk_idx[6] = { 0, 1, 3, 4, 5, 14 };
@@ -598,17 +548,16 @@ static void draw_terminal_contents(const GuiWindow *w, int focused) {
     int32_t ch = w->h - TITLEBAR_H - 18;
     int max_rows = ch / 17;
     if (max_rows < 2) return;
-    int max_cols = (w->w - 24) / 8;
-    if (max_cols < 8) max_cols = 8;
-    if (max_cols > TERM_LINE_CAP - 1) max_cols = TERM_LINE_CAP - 1;
 
-    /* Wrap terminal history dynamically to current window width */
-    static char vis_buf[64][TERM_LINE_CAP];
-    static uint32_t vis_col[64];
-    int total_vis = 0;
+    int hist_rows = max_rows - 1;
+    int max_scr = (g_term_line_count > hist_rows) ? (g_term_line_count - hist_rows) : 0;
+    if (g_term_scroll > max_scr) g_term_scroll = max_scr;
+    if (g_term_scroll < 0) g_term_scroll = 0;
+    int end = g_term_line_count - g_term_scroll;
+    int start = (end > hist_rows) ? (end - hist_rows) : 0;
 
-    int line_start = (g_term_line_count > 64) ? (g_term_line_count - 64) : 0;
-    for (int i = line_start; i < g_term_line_count; ++i) {
+    int row = 0;
+    for (int i = start; i < end && row < hist_rows; i++, row++) {
         uint32_t col = COL_TEXT;
         if (kstrncmp(g_term_lines[i], "[Ring3", 6) == 0 || kstrncmp(g_term_lines[i], "Spawned", 7) == 0 ||
             kstrncmp(g_term_lines[i], "Launched", 8) == 0) {
@@ -616,38 +565,7 @@ static void draw_terminal_contents(const GuiWindow *w, int focused) {
         } else if (kstrncmp(g_term_lines[i], "root@", 5) == 0) {
             col = th_accent();
         }
-        const char *s = g_term_lines[i];
-        size_t len = kstrlen(s);
-        if (len == 0) {
-            int slot = total_vis % 64;
-            vis_buf[slot][0] = '\0';
-            vis_col[slot] = col;
-            total_vis++;
-        } else {
-            for (size_t off = 0; off < len; off += (size_t)max_cols) {
-                size_t chunk = len - off;
-                if (chunk > (size_t)max_cols) chunk = (size_t)max_cols;
-                int slot = total_vis % 64;
-                kmemcpy(vis_buf[slot], s + off, chunk);
-                vis_buf[slot][chunk] = '\0';
-                vis_col[slot] = col;
-                total_vis++;
-            }
-        }
-    }
-
-    int avail = (total_vis > 64) ? 64 : total_vis;
-    int hist_rows = max_rows - 1;
-    int max_scr = (avail > hist_rows) ? (avail - hist_rows) : 0;
-    if (g_term_scroll > max_scr) g_term_scroll = max_scr;
-    if (g_term_scroll < 0) g_term_scroll = 0;
-    int vis_end = total_vis - g_term_scroll;
-    int vis_start = (vis_end > hist_rows) ? (vis_end - hist_rows) : 0;
-
-    int row = 0;
-    for (int v = vis_start; v < vis_end && row < hist_rows; ++v, ++row) {
-        int slot = v % 64;
-        fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + row * 17), vis_col[slot], 0, 1, 1, vis_buf[slot]);
+        fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + row * 17), col, 0, 1, 1, g_term_lines[i]);
     }
     if (g_term_scroll > 0) {
         char sc_s[24];
@@ -657,16 +575,13 @@ static void draw_terminal_contents(const GuiWindow *w, int focused) {
 
     char prompt[200];
     int blink = ((timer_ticks() / 40) % 2) == 0 && focused;
-    uint32_t pcol = COL_GREEN;
     if (term_get_fg_pid() != 0) {
         ksnprintf(prompt, sizeof(prompt), "%s%s", g_term_input, blink ? "_" : "");
-        pcol = COL_WARN;
+        fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + hist_rows * 17), COL_WARN, 0, 1, 1, prompt);
     } else {
         ksnprintf(prompt, sizeof(prompt), "root@marinios:%s$ %s%s", g_shell.cwd, g_term_input, blink ? "_" : "");
+        fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + hist_rows * 17), COL_GREEN, 0, 1, 1, prompt);
     }
-    size_t plen = kstrlen(prompt);
-    const char *pshow = (plen > (size_t)max_cols) ? (prompt + plen - (size_t)max_cols) : prompt;
-    fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + hist_rows * 17), pcol, 0, 1, 1, pshow);
 }
 
 static const char *state_short(TaskState s) {
@@ -1144,9 +1059,7 @@ static void draw_window(int id, int focused, int32_t mx, int32_t my) {
     fb_fill_rect((uint32_t)(wx + 1), (uint32_t)(wy + TITLEBAR_H), (uint32_t)(ww - 2), 1,
                  focused ? th_accent() : th_win_border());
 
-    fb_set_clip(wx + 8, wy + 2, ww - 84, TITLEBAR_H - 2);
     fb_draw_text_scaled((uint32_t)(wx + 12), (uint32_t)(wy + 11), COL_TEXT, 0, 1, 1, wtitle);
-    fb_clear_clip();
 
     /* Window control buttons: Minimize (_), Maximize (+), Close (x) */
     if (id < WIN_COUNT) {
@@ -1176,7 +1089,6 @@ static void draw_window(int id, int focused, int32_t mx, int32_t my) {
     }
 
     const GuiWindow *w = &g_wins[id];
-    fb_set_clip(wx + 2, wy + TITLEBAR_H + 1, ww - 4, wh - TITLEBAR_H - 3);
     if (id == WIN_TERM) draw_terminal_contents(w, focused);
     else if (id == WIN_SYSMON) draw_sysmon_contents(w, mx, my);
     else if (id == WIN_FILES) draw_files_contents(w, mx, my);
@@ -1186,7 +1098,6 @@ static void draw_window(int id, int focused, int32_t mx, int32_t my) {
     else if (id == WIN_BROWSER) apps_draw_browser(w->x, w->y, w->w, w->h, focused, mx, my);
     else if (id == WIN_GEMINI) apps_draw_gemini(w->x, w->y, w->w, w->h, focused, mx, my);
     else if (id == WIN_CRASH) apps_draw_crash(w->x, w->y, w->w, w->h, mx, my);
-    fb_clear_clip();
 }
 
 typedef struct {
@@ -1228,9 +1139,6 @@ static void draw_topbar_dock_and_launcher(int32_t mx, int32_t my) {
                 (g_start_menu_open || hov_start) ? COL_BTN_HOVER : th_title_act(),
                 th_accent(), 0xFFFFFF);
 
-    /* Compact MariniOS brand emblem in top status bar */
-    draw_marinios_logo(104, 4, 20);
-
     int foc = top_window();
     if (foc >= 0) {
         const char *ft = 0;
@@ -1239,12 +1147,12 @@ static void draw_topbar_dock_and_launcher(int32_t mx, int32_t my) {
         if (ft) {
             char short_ft[19];
             kstrncpy(short_ft, ft, sizeof(short_ft));
-            fb_draw_text_scaled(130, 10, COL_TEXT, 0, 1, 1, short_ft);
+            fb_draw_text_scaled(96, 10, COL_TEXT, 0, 1, 1, short_ft);
         }
     }
 
     /* Running/minimized Ring-3 or extra pills in topbar center */
-    int32_t px = 286;
+    int32_t px = 250;
     int32_t max_px = (int32_t)g_scr_w - 470;
     for (int i = WIN_COUNT; i < TOTAL_WINS && px + 96 < max_px; ++i) {
         UserWinSlot *uw = uwin_get_slot(i - WIN_COUNT);
@@ -1938,13 +1846,6 @@ static void handle_key(char c) {
 
 void gui_run(const char *cpu_brand, const char *cpu_vendor) {
     fb_get_info(&g_scr_w, &g_scr_h, NULL, NULL);
-    g_logo_argb = NULL;
-    g_logo_w = 0;
-    g_logo_h = 0;
-    if (embedded_marinios_logo_size > 0) {
-        png_decode(embedded_marinios_logo, (size_t)embedded_marinios_logo_size,
-                    &g_logo_w, &g_logo_h, &g_logo_argb);
-    }
     kstrncpy(g_cpu_brand, cpu_brand ? cpu_brand : "", sizeof(g_cpu_brand));
     kstrncpy(g_cpu_vendor, cpu_vendor ? cpu_vendor : "x86-64", sizeof(g_cpu_vendor));
 

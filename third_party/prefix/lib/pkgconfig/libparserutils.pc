@@ -1,0 +1,10 @@
+prefix=/c/Users/marku/Downloads/AI-OS/third_party/prefix
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libparserutils
+Description: Utility library for facilitating parser development
+Version: 0.2.5
+Libs: -L${libdir} -lparserutils
+Cflags: -I${includedir}

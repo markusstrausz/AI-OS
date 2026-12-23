@@ -17,13 +17,10 @@ void crash_record_user_fault(const InterruptFrame *frame, const char *exc_name, 
 {
     if (!frame) return;
 
-    int idx;
-    if (g_crash_cnt < CRASH_MAX_RECORDS) {
-        idx = g_crash_cnt++;
-    } else {
+    int idx = (g_crash_cnt < CRASH_MAX_RECORDS) ? g_crash_cnt++ : (CRASH_MAX_RECORDS - 1);
+    if (g_crash_cnt == CRASH_MAX_RECORDS && idx == CRASH_MAX_RECORDS - 1) {
         for (int i = 1; i < CRASH_MAX_RECORDS; ++i)
             g_crashes[i - 1] = g_crashes[i];
-        idx = CRASH_MAX_RECORDS - 1;
     }
 
     Task *cur = sched_current_task();
@@ -93,29 +90,14 @@ int crash_trigger_test(int kind)
     uint64_t upml4 = vmm_create_user_pml4();
     uint64_t code_pa = pmm_alloc_page();
     uint64_t stck_pa = pmm_alloc_page();
-    if (!upml4 || !code_pa || !stck_pa) {
-        if (code_pa) pmm_free_page(code_pa);
-        if (stck_pa) pmm_free_page(stck_pa);
-        if (upml4) vmm_free_user_pml4(upml4);
-        serial_printf("[CRASH] crash_trigger_test: OOM allocating fault test pages\n");
+    if (!upml4 || !code_pa || !stck_pa)
         return -1;
-    }
 
     uint64_t code_va = 0x400000ULL;
     uint64_t stck_va = 0x7FFFFFE00000ULL;
-    if (vmm_map_page(upml4, code_va, code_pa, VMM_PRESENT | VMM_USER) != 0) {
-        pmm_free_page(code_pa);
-        pmm_free_page(stck_pa);
-        vmm_free_user_pml4(upml4);
-        serial_printf("[CRASH] crash_trigger_test: failed to map code page\n");
+    if (vmm_map_page(upml4, code_va, code_pa, VMM_PRESENT | VMM_USER) != 0 ||
+        vmm_map_page(upml4, stck_va, stck_pa, VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX) != 0)
         return -2;
-    }
-    if (vmm_map_page(upml4, stck_va, stck_pa, VMM_PRESENT | VMM_USER | VMM_WRITE | VMM_NX) != 0) {
-        pmm_free_page(stck_pa);
-        vmm_free_user_pml4(upml4); /* frees code_pa which is already mapped */
-        serial_printf("[CRASH] crash_trigger_test: failed to map stack page\n");
-        return -2;
-    }
 
     uint8_t *code = (uint8_t *)(uintptr_t)phys_to_virt(code_pa);
     const char *tname = "fault_test";
@@ -137,11 +119,7 @@ int crash_trigger_test(int kind)
     }
 
     int pid = sched_spawn_user(tname, code_va, stck_va + PAGE_SIZE, upml4);
-    if (pid > 0) {
+    if (pid > 0)
         sched_set_mem((uint32_t)pid, 16384ULL + 2 * PAGE_SIZE);
-    } else {
-        vmm_free_user_pml4(upml4);
-        serial_printf("[CRASH] crash_trigger_test: sched_spawn_user failed for %s\n", tname);
-    }
     return pid;
 }

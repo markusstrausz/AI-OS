@@ -31,9 +31,6 @@ typedef struct {
     uint64_t  heap_start;
     uint64_t  heap_end;
     int       is_user;
-    uint8_t   priority;    /* 0=low, 1=normal, 2=high, 3=realtime */
-    uint8_t   dyn_prio;    /* effective priority after aging */
-    uint8_t   wait_ticks;  /* ticks waiting in READY queue for aging */
     uint8_t   fx_state[512] __attribute__((aligned(16)));
 } Task;
 
@@ -51,7 +48,6 @@ void     sched_mark_current_dead(void);
 int      sched_kill(uint32_t pid);
 void     sched_reap_dead(void);
 void     sched_set_mem(uint32_t pid, uint64_t mem_bytes);
-int      sched_set_priority(uint32_t pid, uint8_t priority);
 uint32_t sched_current_pid(void);
 Task    *sched_current_task(void);
 int      sched_is_pid_alive(uint32_t pid);

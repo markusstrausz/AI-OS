@@ -1,0 +1,10 @@
+prefix=/c/Users/marku/Downloads/AI-OS/third_party/prefix
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libnsutils
+Description: NetSurf utilities
+Version: 0.1.1
+Libs: -L${libdir} -lnsutils
+Cflags: -I${includedir}

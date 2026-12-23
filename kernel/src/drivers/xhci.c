@@ -2,15 +2,12 @@
 #include "drivers/pci.h"
 #include "drivers/ps2.h"
 #include "drivers/serial.h"
-#include "drivers/timer.h"
 #include "lib/kstring.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 
-#define XHCI_RING_TRBS      64
-#define XHCI_MAX_HID        8
-#define USB_REPEAT_DELAY_MS 420u
-#define USB_REPEAT_RATE_MS  40u
+#define XHCI_RING_TRBS 64
+#define XHCI_MAX_HID   8
 
 /* TRB Types */
 #define TRB_NORMAL          1u
@@ -65,9 +62,6 @@ typedef struct {
     uint8_t  *report_buf;
     uint64_t  report_phys;
     uint8_t   prev_keys[6];
-    uint8_t   repeat_usage;
-    uint8_t   repeat_mod;
-    uint64_t  repeat_next_ms;
 } XhciHidDev;
 
 static volatile uint8_t *g_cap = 0;
@@ -671,22 +665,6 @@ static void handle_hid_report(XhciHidDev *dev)
         int ctrl  = ((mod & 0x11u) != 0); /* Left/Right Ctrl */
         int shift = ((mod & 0x22u) != 0); /* Left/Right Shift */
         int altgr = ((mod & 0x40u) != 0); /* Right Alt (AltGr) */
-
-        if (dev->repeat_usage != 0) {
-            int kept = 0;
-            for (int i = 0; i < 6; ++i) {
-                if (r[2 + i] == dev->repeat_usage) {
-                    kept = 1;
-                    break;
-                }
-            }
-            if (!kept || ctrl) {
-                dev->repeat_usage = 0;
-            } else {
-                dev->repeat_mod = mod;
-            }
-        }
-
         for (int i = 0; i < 6; ++i) {
             uint8_t code = r[2 + i];
             if (code == 0) continue;
@@ -699,14 +677,8 @@ static void handle_hid_report(XhciHidDev *dev)
             }
             if (!already) {
                 char ch = hid_usage_to_ascii(code, shift, ctrl, altgr);
-                if (ch) {
+                if (ch)
                     ps2_inject_key(ch);
-                    if (!ctrl) {
-                        dev->repeat_usage = code;
-                        dev->repeat_mod = mod;
-                        dev->repeat_next_ms = timer_uptime_ms() + USB_REPEAT_DELAY_MS;
-                    }
-                }
             }
         }
         kmemcpy(dev->prev_keys, r + 2, 6);
@@ -856,44 +828,6 @@ static void dispatch_hid_transfer(uint8_t slot, uint32_t cc)
     }
 }
 
-static void xhci_kbd_repeat_tick(void)
-{
-    uint64_t now = timer_uptime_ms();
-    for (int i = 0; i < g_hid_count; ++i) {
-        XhciHidDev *dev = &g_hids[i];
-        if (!dev->active || dev->kind != HID_KEYBOARD || dev->repeat_usage == 0)
-            continue;
-
-        int still_held = 0;
-        for (int k = 0; k < 6; ++k) {
-            if (dev->prev_keys[k] == dev->repeat_usage) {
-                still_held = 1;
-                break;
-            }
-        }
-        if (!still_held) {
-            dev->repeat_usage = 0;
-            continue;
-        }
-
-        uint8_t mod = dev->repeat_mod;
-        int ctrl  = ((mod & 0x11u) != 0);
-        int shift = ((mod & 0x22u) != 0);
-        int altgr = ((mod & 0x40u) != 0);
-        if (ctrl) {
-            dev->repeat_usage = 0;
-            continue;
-        }
-
-        if (now >= dev->repeat_next_ms) {
-            char ch = hid_usage_to_ascii(dev->repeat_usage, shift, 0, altgr);
-            if (ch)
-                ps2_inject_key(ch);
-            dev->repeat_next_ms = now + USB_REPEAT_RATE_MS;
-        }
-    }
-}
-
 void xhci_poll(void)
 {
     if (!g_xhci_ready || !g_ev_ring)
@@ -925,8 +859,6 @@ void xhci_poll(void)
             dispatch_hid_transfer(slot, cc);
         }
     }
-
-    xhci_kbd_repeat_tick();
 }
 
 int xhci_is_ready(void)        { return g_xhci_ready; }

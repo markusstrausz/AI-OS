@@ -834,51 +834,6 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
                       (unsigned long long)tx, (unsigned long long)rx);
             sh_puts(st, line);
         }
-    } else if (kstrcmp(cmd, "netdiag") == 0) {
-        NetDiagStats nd;
-        net_get_diag(&nd);
-        ksnprintf(line, sizeof(line),
-                  "Network Diagnostics:\n"
-                  "  TCP retransmits : %llu\n"
-                  "  IP bad checksum : %llu\n"
-                  "  DNS queries/fail: %llu / %llu\n"
-                  "  FW allow / drop : %llu / %llu\n",
-                  (unsigned long long)nd.tcp_retransmits,
-                  (unsigned long long)nd.ip_bad_csum,
-                  (unsigned long long)nd.dns_queries,
-                  (unsigned long long)nd.dns_failures,
-                  (unsigned long long)nd.fw_allowed,
-                  (unsigned long long)nd.fw_dropped);
-        sh_puts(st, line);
-    } else if (kstrcmp(cmd, "fw") == 0) {
-        char sub[16], arg1[24], arg2[16];
-        next_token(&p, sub, sizeof(sub));
-        next_token(&p, arg1, sizeof(arg1));
-        next_token(&p, arg2, sizeof(arg2));
-        if (kstrcmp(sub, "clear") == 0) {
-            net_fw_clear();
-            sh_puts(st, "Firewall rules cleared.\n");
-        } else if ((kstrcmp(sub, "drop") == 0 || kstrcmp(sub, "allow") == 0) && arg1[0]) {
-            uint8_t proto = 0;
-            if (kstrcmp(arg1, "icmp") == 0) proto = 1;
-            else if (kstrcmp(arg1, "tcp") == 0) proto = 6;
-            else if (kstrcmp(arg1, "udp") == 0) proto = 17;
-            uint32_t dport32 = 0;
-            for (int i = 0; arg2[i] >= '0' && arg2[i] <= '9'; ++i)
-                dport32 = dport32 * 10u + (uint32_t)(arg2[i] - '0');
-            uint16_t dport = (dport32 <= 65535u) ? (uint16_t)dport32 : 0;
-            uint8_t act = (kstrcmp(sub, "drop") == 0) ? NET_FW_ACTION_DROP : NET_FW_ACTION_ALLOW;
-            int id = net_fw_add_rule(proto, 0, 0, dport, act);
-            if (id >= 0) {
-                ksnprintf(line, sizeof(line), "Firewall rule #%d added: %s %s port=%u\n",
-                          id, sub, arg1, (unsigned)dport);
-                sh_puts(st, line);
-            } else {
-                sh_puts(st, "Firewall rule table full.\n");
-            }
-        } else {
-            sh_puts(st, "Usage: fw <allow|drop> <any|icmp|tcp|udp> [dport] | fw clear\n");
-        }
     } else if (kstrcmp(cmd, "dhcp") == 0) {
         if (!net_is_ready()) {
             sh_puts(st, "dhcp: no NIC ready\n");
@@ -1071,25 +1026,6 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
     } else if (kstrcmp(cmd, "reap") == 0) {
         sched_reap_dead();
         sh_puts(st, "Reaped dead task slots and freed kernel stacks\n");
-    } else if (kstrcmp(cmd, "prio") == 0) {
-        char a1[24], a2[16];
-        next_token(&p, a1, sizeof(a1));
-        next_token(&p, a2, sizeof(a2));
-        if (a1[0] < '0' || a1[0] > '9' || a2[0] < '0' || a2[0] > '3') {
-            sh_puts(st, "Usage: prio <pid> <0..3>\n");
-            return;
-        }
-        uint32_t pid = 0;
-        for (int i = 0; a1[i] >= '0' && a1[i] <= '9'; i++)
-            pid = pid * 10u + (uint32_t)(a1[i] - '0');
-        uint8_t pr = (uint8_t)(a2[0] - '0');
-        if (sched_set_priority(pid, pr) == 0) {
-            ksnprintf(line, sizeof(line), "Set PID %u priority to %u\n", pid, (unsigned)pr);
-            sh_puts(st, line);
-        } else {
-            ksnprintf(line, sizeof(line), "prio: PID %u not found\n", pid);
-            sh_puts(st, line);
-        }
     } else if (kstrcmp(cmd, "crashes") == 0) {
         char arg[32];
         next_token(&p, arg, sizeof(arg));

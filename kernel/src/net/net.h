@@ -36,21 +36,3 @@ int  net_tcp_accept(int listen_sock, uint32_t timeout_ms);
 int  net_tcp_send(int sock, const void *data, size_t len);
 int  net_tcp_recv(int sock, void *buf, size_t cap, uint32_t timeout_ms);
 void net_tcp_close(int sock);
-
-/* Inbound packet filter & network diagnostics */
-#define NET_FW_MAX_RULES 16
-#define NET_FW_ACTION_ALLOW 0
-#define NET_FW_ACTION_DROP  1
-
-typedef struct {
-    uint64_t tcp_retransmits;
-    uint64_t fw_allowed;
-    uint64_t fw_dropped;
-    uint64_t ip_bad_csum;
-    uint64_t dns_queries;
-    uint64_t dns_failures;
-} NetDiagStats;
-
-int  net_fw_add_rule(uint8_t proto, uint32_t src_ip, uint32_t src_mask, uint16_t dst_port, uint8_t action);
-void net_fw_clear(void);
-void net_get_diag(NetDiagStats *out);

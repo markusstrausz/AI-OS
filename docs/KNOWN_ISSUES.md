@@ -2,7 +2,10 @@
 
 ## 1. Netzwerk & WLAN
 - **Kein natives WLAN (802.11) auf Bare-Metal:**
-  - Es existieren aktuell nur kabelgebundene Ethernet-Treiber (`e1000` und `RTL8139`).
+  - Eine PCI-Klassen-/Vendor-/Device-ID-Erkennung existiert mit `wifi status`; native WLAN-Frames und Treiber fehlen.
+  - Für AR9285 ist jetzt ein Diagnosepfad für SREV-Prüfung, RTC-Reset/Wakeup und lesenden 4K-EEPROM-/MAC-Zugriff vorhanden. Er ist nicht auf echter AR9285-Hardware verifiziert und aktiviert weder Bus-Mastering noch TX/RX-DMA.
+  - PHY-/RF-Initialisierung, Kanalwahl, RX-DMA und Beacon-Empfang fehlen weiterhin.
+  - Es existieren aktuell nur kabelgebundene Ethernet-Treiber (`e1000`, `RTL8139`, VirtIO-Net).
   - Es fehlen chipsatzspezifische PCIe-/USB-WLAN-Hardwaretreiber (z. B. Intel `iwlwifi`, Realtek, Broadcom, Qualcomm), ein Firmware-Loader für binäre Hersteller-Blobs, die 802.11-MAC-Schicht (Scan/Auth/Assoc) sowie ein WPA2/WPA3-Supplicant (EAPOL 4-Way-Handshake, PBKDF2, AES-CCMP).
   - **QEMU-Einschränkung:** QEMU (`11.1.3`) emuliert keine 802.11-PCIe-WLAN-Hardware (nur kabelgebundene/virtuelle NICs wie `e1000`, `rtl8139`, `virtio-net`, `usb-net`). Echtes WLAN auf Host-Seite funktioniert in QEMU aktuell indirekt per NAT über den virtuellen `e1000`-Adapter.
 - **Kein USB-Ethernet / Tethering (`usb-net`):** Trotz vorhandenem xHCI-Stack gibt es noch keinen CDC-ECM- oder RNDIS-Netzwerktreiber.
@@ -19,8 +22,9 @@
 ## 3. Hardware & Audio
 - **PCI-Scan auf Bus `0..7` begrenzt (`pci.c`):**
   - Systeme mit Geräten auf PCIe-Bussen `> 7` oder mehreren PCIe-Segmenten (MCFG/ECAM) werden aktuell nicht vollständig gescannt.
-- **QEMU Audio unter Windows ohne Mikrofon:**
-  - `-device AC97,audiodev=snd0` mit `-audiodev sdl` kann auf Windows-Hosts ohne aktives Aufnahme-Endgerät WASAPI-Recording-Fehlermeldungen auslösen (Abhilfe: `-NoAudio` beim Start oder Deaktivieren von Recording-Voices).
+- **QEMU Audio unter Windows:**
+  - Der Standardstart verwendet `ich9-intel-hda` mit `hda-output`; damit wird kein Aufnahme-Endgerät angefordert.
+  - `-NoAudio` kann weiterhin für vollständig lautlose Starts verwendet werden.
 
 ## 4. Speicher, Sicherheit & Toolchain
 - **Kein Multi-User- / Rechtemodell:** Alle Prozesse laufen ohne Benutzer-/Dateirechte-Isolation (`root`), es existiert kein Swap/Demand-Paging bei erschöpftem RAM.

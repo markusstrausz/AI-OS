@@ -1,28 +1,19 @@
 #include "ps2.h"
 #include "io.h"
 #include "serial.h"
-#include "timer.h"
 #include "../cpu/idt.h"
 #include "../cpu/pic.h"
-#include "../lib/sync.h"
 
 #define PS2_DATA   0x60
 #define PS2_STATUS 0x64
 #define PS2_CMD    0x64
 
-#define KEY_BUF_SIZE        128
-#define KEY_REPEAT_DELAY_MS 450u
-#define KEY_REPEAT_RATE_MS  40u
+#define KEY_BUF_SIZE 128
 
 static volatile char g_key_buf[KEY_BUF_SIZE];
 static volatile uint32_t g_key_head = 0;
 static volatile uint32_t g_key_tail = 0;
 static volatile uint64_t g_key_irqs = 0;
-
-static volatile uint8_t  g_held_sc = 0;
-static volatile uint8_t  g_held_ext = 0;
-static volatile char     g_held_ch = 0;
-static volatile uint64_t g_held_next_ms = 0;
 
 static int g_shift_left = 0;
 static int g_shift_right = 0;
@@ -142,26 +133,6 @@ static void push_char(char ch)
     }
 }
 
-static void ps2_clear_hold(void)
-{
-    g_held_sc = 0;
-    g_held_ext = 0;
-    g_held_ch = 0;
-    g_held_next_ms = 0;
-}
-
-static void ps2_track_hold(uint8_t ext, uint8_t sc, char ch)
-{
-    if (ch == 0) {
-        ps2_clear_hold();
-        return;
-    }
-    g_held_sc = sc;
-    g_held_ext = ext;
-    g_held_ch = ch;
-    g_held_next_ms = timer_uptime_ms() + KEY_REPEAT_DELAY_MS;
-}
-
 static void ps2_keyboard_irq(const InterruptFrame *frame)
 {
     (void)frame;
@@ -179,38 +150,30 @@ static void ps2_keyboard_irq(const InterruptFrame *frame)
     if (g_ext_prefix) {
         g_ext_prefix = 0;
         if ((sc & 0x80u) != 0) {
-            uint8_t make = (uint8_t)(sc & 0x7Fu);
-            if (make == 0x38) { g_altgr = 0; ps2_clear_hold(); }
-            else if (g_held_ext && make == g_held_sc) ps2_clear_hold();
+            if ((sc & 0x7Fu) == 0x38) g_altgr = 0;
             return;
         }
-        if (sc == 0x38) { g_altgr = 1; ps2_clear_hold(); return; }
-        char ext_ch = 0;
-        if (sc == 0x48) ext_ch = PS2_KEY_UP;
-        else if (sc == 0x50) ext_ch = PS2_KEY_DOWN;
-        else if (sc == 0x4B) ext_ch = PS2_KEY_LEFT;
-        else if (sc == 0x4D) ext_ch = PS2_KEY_RIGHT;
-        else if (sc == 0x53) ext_ch = 127;
-        if (ext_ch) {
-            push_char(ext_ch);
-            ps2_track_hold(1, sc, ext_ch);
-        }
+        if (sc == 0x38) { g_altgr = 1; return; }
+        if (sc == 0x48) push_char(PS2_KEY_UP);
+        else if (sc == 0x50) push_char(PS2_KEY_DOWN);
+        else if (sc == 0x4B) push_char(PS2_KEY_LEFT);
+        else if (sc == 0x4D) push_char(PS2_KEY_RIGHT);
+        else if (sc == 0x53) push_char(127);
         return;
     }
 
     if (sc & 0x80u) {
         uint8_t make = (uint8_t)(sc & 0x7Fu);
-        if (make == 0x2A) { g_shift_left = 0; ps2_clear_hold(); }
-        else if (make == 0x36) { g_shift_right = 0; ps2_clear_hold(); }
-        else if (make == 0x1D) { g_ctrl = 0; ps2_clear_hold(); }
-        else if (!g_held_ext && make == g_held_sc) ps2_clear_hold();
+        if (make == 0x2A) g_shift_left = 0;
+        else if (make == 0x36) g_shift_right = 0;
+        else if (make == 0x1D) g_ctrl = 0;
         return;
     }
 
-    if (sc == 0x2A) { g_shift_left = 1; ps2_clear_hold(); return; }
-    if (sc == 0x36) { g_shift_right = 1; ps2_clear_hold(); return; }
-    if (sc == 0x1D) { g_ctrl = 1; ps2_clear_hold(); return; }
-    if (sc == 0x3A) { g_caps_lock = !g_caps_lock; ps2_clear_hold(); return; }
+    if (sc == 0x2A) { g_shift_left = 1; return; }
+    if (sc == 0x36) { g_shift_right = 1; return; }
+    if (sc == 0x1D) { g_ctrl = 1; return; }
+    if (sc == 0x3A) { g_caps_lock = !g_caps_lock; return; }
 
     if (sc < 128) {
         int shifted = (g_shift_left || g_shift_right);
@@ -218,7 +181,6 @@ static void ps2_keyboard_irq(const InterruptFrame *frame)
         const char *shift_tbl = (g_keymap == KEYMAP_DE) ? scancode_de_shift  : scancode_shift;
         char base_ch = norm_tbl[sc];
         if (g_ctrl && base_ch >= 'a' && base_ch <= 'z') {
-            ps2_clear_hold();
             push_char((char)(base_ch - 'a' + 1)); /* Ctrl+A..Z -> 1..26 */
             return;
         }
@@ -232,24 +194,15 @@ static void ps2_keyboard_irq(const InterruptFrame *frame)
             else if (sc == 0x0C) ag = '\\';
             else if (sc == 0x1B) ag = '~';
             else if (sc == 0x56) ag = '|';
-            if (ag) {
-                push_char(ag);
-                ps2_track_hold(0, sc, ag);
-                return;
-            }
+            if (ag) { push_char(ag); return; }
         }
         char ch = shifted ? shift_tbl[sc] : base_ch;
         if (ch >= 'a' && ch <= 'z' && (g_caps_lock ^ shifted))
             ch = (char)(ch - 'a' + 'A');
         else if (ch >= 'A' && ch <= 'Z' && g_caps_lock && !shifted)
             ch = (char)(ch - 'A' + 'a');
-        if (ch != 0) {
+        if (ch != 0)
             push_char(ch);
-            if (!g_ctrl)
-                ps2_track_hold(0, sc, ch);
-            else
-                ps2_clear_hold();
-        }
     }
 }
 
@@ -351,11 +304,7 @@ void ps2_init(int32_t screen_width, int32_t screen_height)
     ps2_wait_write(); outb(PS2_CMD, 0xAE);
     ps2_wait_write(); outb(PS2_CMD, 0xA8);
 
-    /* Keyboard typematic rate (~500ms delay, ~24Hz) & enable scanning */
-    ps2_wait_write(); outb(PS2_DATA, 0xF3);
-    (void)ps2_read_ack();
-    ps2_wait_write(); outb(PS2_DATA, 0x22);
-    (void)ps2_read_ack();
+    /* Keyboard enable scanning */
     ps2_wait_write(); outb(PS2_DATA, 0xF4);
     (void)ps2_read_ack();
 
@@ -379,35 +328,17 @@ void ps2_init(int32_t screen_width, int32_t screen_height)
     pic_unmask(12);
 }
 
-void ps2_poll_repeat(void)
-{
-    uint64_t flags = irq_save();
-    if (g_held_ch != 0) {
-        uint64_t now = timer_uptime_ms();
-        if (now >= g_held_next_ms) {
-            push_char(g_held_ch);
-            g_held_next_ms = now + KEY_REPEAT_RATE_MS;
-        }
-    }
-    irq_restore(flags);
-}
-
 int ps2_has_key(void)
 {
-    ps2_poll_repeat();
     return g_key_head != g_key_tail;
 }
 
 char ps2_getchar(void)
 {
-    uint64_t flags = irq_save();
-    if (g_key_head == g_key_tail) {
-        irq_restore(flags);
+    if (g_key_head == g_key_tail)
         return 0;
-    }
     char ch = g_key_buf[g_key_tail];
     g_key_tail = (g_key_tail + 1u) % KEY_BUF_SIZE;
-    irq_restore(flags);
     return ch;
 }
 
@@ -453,11 +384,8 @@ uint64_t ps2_mouse_irqs(void)
 
 void ps2_inject_key(char ch)
 {
-    if (ch) {
-        uint64_t flags = irq_save();
+    if (ch)
         push_char(ch);
-        irq_restore(flags);
-    }
 }
 
 void ps2_inject_mouse(int32_t dx, int32_t dy, uint8_t buttons)

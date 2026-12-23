@@ -1,26 +1,6 @@
 # AI-OS (x86-64 Self-Hosted Workstation – v1.1)
 
-<p align="center">
-  <img src="assets/marinios-logo.png" alt="MariniOS Logo" width="240">
-</p>
-
-## Screenshots
-
-<p align="center">
-  <img src="docs/screenshots/marinios-desktop.png" alt="MariniOS Desktop" width="960">
-</p>
-
 Eigenentwicklung eines 64-Bit-Betriebssystems (x86-64) in **C** und **Assembler (NASM)** auf Basis des **Limine**-Bootloaders — **USB-bootfähig (BIOS + 64-Bit-UEFI)**, **Live-RAM- & SATA-fähig**, mit **eigenem C-Compiler**, **C-IDE**, **Texteditor**, **HTML-Webbrowser**, **Task Manager**, **Crash Manager**, **Netzwerkstack** und **Gemini-KI-Anbindung**.
-
-## Herkunft des Namens „Marini“
-
-**Marini** setzt sich aus **Markus** und **Gemini** zusammen. Der Name verbindet den Entwicklernamen mit der Gemini-KI, die als KI-Assistent direkt in AI-OS integriert ist.
-
-## Lizenz und Drittanbieter
-
-MariniOS steht unter der **GNU General Public License v3.0 oder später** (`GPL-3.0-or-later`). Die vollständige Lizenz befindet sich in [LICENSE](LICENSE).
-
-Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dokumentiert. Insbesondere behält der Limine-Bootloader seine eigene BSD-2-Clause-Lizenz; seine Lizenzdatei liegt in [limine/LICENSE](limine/LICENSE).
 
 ## Architektur & Stack
 - **Architektur:** x86-64 (Higher-Half Kernel ab `0xffffffff80000000`, `-mcmodel=kernel`, 2 MiB HHDM Large Pages + isolierte User-PML4s)

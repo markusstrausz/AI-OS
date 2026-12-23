@@ -54,11 +54,7 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
     if (*(const uint32_t *)eh->e_ident != ELF_MAGIC
         || eh->e_ident[4] != 2 /* ELFCLASS64 */
         || eh->e_type != ET_EXEC
-        || eh->e_machine != EM_X86_64
-        || eh->e_phentsize < sizeof(Elf64_Phdr)
-        || eh->e_phnum == 0
-        || eh->e_entry == 0
-        || eh->e_entry >= 0x00007FFFFFF00000ULL) {
+        || eh->e_machine != EM_X86_64) {
         serial_printf("[ELF ] Invalid ELF64 executable: %s\n", vfs_path);
         return -2;
     }
@@ -70,23 +66,13 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
     uint64_t mapped_bytes = 0;
 
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
-        uint64_t ph_span = (uint64_t)i * eh->e_phentsize;
-        if (eh->e_phoff > raw_size || ph_span > raw_size - eh->e_phoff ||
-            raw_size - (eh->e_phoff + ph_span) < sizeof(Elf64_Phdr)) {
-            serial_printf("[ELF ] Truncated program header %u in %s\n", (unsigned)i, vfs_path);
-            vmm_free_user_pml4(user_pml4);
-            return -4;
-        }
-        uint64_t ph_off = eh->e_phoff + ph_span;
+        uint64_t ph_off = eh->e_phoff + (uint64_t)i * eh->e_phentsize;
+        if (ph_off + sizeof(Elf64_Phdr) > raw_size)
+            continue;
         const Elf64_Phdr *ph = (const Elf64_Phdr *)(bytes + ph_off);
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
             continue;
-        if (ph->p_filesz > ph->p_memsz ||
-            ph->p_vaddr >= 0x00007FFFFFF00000ULL ||
-            ph->p_memsz > 0x00007FFFFFF00000ULL - ph->p_vaddr ||
-            ph->p_offset > raw_size ||
-            ph->p_filesz > raw_size - ph->p_offset) {
-            serial_printf("[ELF ] Invalid PT_LOAD segment %u in %s\n", (unsigned)i, vfs_path);
+        if (ph->p_vaddr >= 0x00007FFFFFF00000ULL) {
             vmm_free_user_pml4(user_pml4);
             return -4;
         }
@@ -98,8 +84,7 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
         if (!(ph->p_flags & PF_X)) flags |= VMM_NX;
 
         for (uint64_t va = seg_start; va < seg_end; va += PAGE_SIZE) {
-            uint64_t existing_flags = 0;
-            uint64_t existing_pa = vmm_virt_to_phys(user_pml4, va, &existing_flags);
+            uint64_t existing_pa = vmm_virt_to_phys(user_pml4, va, 0);
             uint64_t pa = existing_pa;
             if (!pa) {
                 pa = pmm_alloc_page();
@@ -109,11 +94,6 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
                     return -5;
                 }
                 mapped_bytes += PAGE_SIZE;
-            } else {
-                uint64_t merged = existing_flags | (flags & VMM_WRITE);
-                if (!(flags & VMM_NX)) merged &= ~VMM_NX;
-                if (merged != existing_flags)
-                    (void)vmm_map_page(user_pml4, va, pa, merged);
             }
             /* Copy overlapping file bytes into physical page via HHDM */
             uint64_t page_end = va + PAGE_SIZE;
@@ -121,14 +101,10 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
             uint64_t file_end   = ph->p_vaddr + ph->p_filesz;
             uint64_t copy_s = (va > file_start) ? va : file_start;
             uint64_t copy_e = (page_end < file_end) ? page_end : file_end;
-            if (copy_e > copy_s) {
-                uint64_t src_off = ph->p_offset + (copy_s - ph->p_vaddr);
-                size_t copy_len = (size_t)(copy_e - copy_s);
-                if (src_off <= raw_size && copy_len <= raw_size - src_off) {
-                    kmemcpy((uint8_t *)(uintptr_t)phys_to_virt(pa) + (copy_s - va),
-                            bytes + src_off,
-                            copy_len);
-                }
+            if (copy_e > copy_s && ph->p_offset + (copy_e - ph->p_vaddr) <= raw_size) {
+                kmemcpy((uint8_t *)(uintptr_t)phys_to_virt(pa) + (copy_s - va),
+                        bytes + ph->p_offset + (copy_s - ph->p_vaddr),
+                        (size_t)(copy_e - copy_s));
             }
         }
     }

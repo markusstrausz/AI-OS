@@ -10,8 +10,6 @@ void fb_present(void);
 void fb_present_rect(int32_t x, int32_t y, int32_t w, int32_t h);
 void fb_present_with_cursor(int32_t mx, int32_t my);
 void fb_present_cursor_move(int32_t mx, int32_t my);
-void fb_set_clip(int32_t x, int32_t y, int32_t w, int32_t h);
-void fb_clear_clip(void);
 int  fb_ready(void);
 void fb_clear(uint32_t bg_rgb);
 void fb_set_color(uint32_t fg_rgb, uint32_t bg_rgb);

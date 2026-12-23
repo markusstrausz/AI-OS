@@ -17,7 +17,6 @@
 #define TERM_IN_CAP  1024
 #define MAX_PROC_FDS 16
 #define MAX_HEAP_SZ  (64ULL * 1024ULL * 1024ULL)
-#define MAX_FD_SIZE  (4ULL * 1024ULL * 1024ULL)
 
 static char g_term_out[TERM_OUT_CAP];
 static volatile uint32_t g_term_head = 0;
@@ -268,17 +267,10 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             }
             if (kfd->flags & SYS_O_APPEND)
                 kfd->pos = kfd->size;
-            if (len > MAX_FD_SIZE || kfd->pos > MAX_FD_SIZE - len) {
-                spinlock_release(&g_fd_lock, fl);
-                kfree(tmp);
-                frame->rax = (uint64_t)-1;
-                break;
-            }
             size_t needed = kfd->pos + len;
             if (needed + 1 > kfd->cap) {
                 size_t ncap = (needed + 1) * 2;
                 if (ncap < 512) ncap = 512;
-                if (ncap > MAX_FD_SIZE + 1) ncap = MAX_FD_SIZE + 1;
                 uint8_t *nb = (uint8_t *)krealloc(kfd->buf, ncap);
                 if (!nb) {
                     spinlock_release(&g_fd_lock, fl);
@@ -288,10 +280,6 @@ static uint64_t handle_syscall(InterruptFrame *frame)
                 }
                 kfd->buf = nb;
                 kfd->cap = ncap;
-            }
-            /* Zero-fill hole if seeking past EOF to prevent kernel heap data leak */
-            if (kfd->pos > kfd->size) {
-                kmemset(kfd->buf + kfd->size, 0, kfd->pos - kfd->size);
             }
             kmemcpy(kfd->buf + kfd->pos, tmp, len);
             kfd->pos += len;
@@ -398,9 +386,8 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             }
             if (got == 0) {
                 frame->rax = (uint64_t)-11; /* EAGAIN */
-            } else if (copy_to_user(cr3, a2, tmp, got) != 0) {
-                frame->rax = (uint64_t)-1;
             } else {
+                copy_to_user(cr3, a2, tmp, got);
                 frame->rax = got;
             }
         done_read:
@@ -426,9 +413,9 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             kmemcpy(tmp, kfd->buf + kfd->pos, n);
             kfd->pos += n;
             spinlock_release(&g_fd_lock, fl);
-            int cpy_rc = copy_to_user(cr3, a2, tmp, n);
+            copy_to_user(cr3, a2, tmp, n);
             kfree(tmp);
-            frame->rax = (cpy_rc == 0) ? n : (uint64_t)-1;
+            frame->rax = n;
         } else {
             spinlock_release(&g_fd_lock, fl);
             frame->rax = 0;
@@ -554,7 +541,7 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             break;
         }
         if (inc < 0) {
-            uint64_t dec = (uint64_t)(-(inc + 1)) + 1ULL;
+            uint64_t dec = (uint64_t)(-inc);
             if (dec > old_end - cur->heap_start) {
                 frame->rax = (uint64_t)-1;
                 break;
@@ -750,8 +737,8 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         uint8_t *tmp = (uint8_t *)kmalloc(cap ? cap : 1);
         if (!tmp) { frame->rax = (uint64_t)-1; break; }
         int rc = net_tcp_recv((int)a1, tmp, cap, 200);
-        if (rc > 0 && copy_to_user(cr3, a2, tmp, (size_t)rc) != 0)
-            rc = -1;
+        if (rc > 0)
+            copy_to_user(cr3, a2, tmp, (size_t)rc);
         kfree(tmp);
         frame->rax = (uint64_t)rc;
         break;
@@ -783,14 +770,11 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         if (!buf) { frame->rax = (uint64_t)-1; break; }
         size_t blen = 0;
         int status = net_http_get(url, buf, cap, &blen);
-        if (status > 0 && blen > 0) {
-            if (copy_to_user(cr3, req.out_ptr, buf, (blen < cap) ? blen : cap) != 0)
-                status = -1;
-        }
+        if (status > 0 && blen > 0)
+            copy_to_user(cr3, req.out_ptr, buf, (blen < cap) ? blen : cap);
         if (req.out_len_ptr) {
             uint64_t bl64 = (uint64_t)blen;
-            if (copy_to_user(cr3, req.out_len_ptr, &bl64, sizeof(bl64)) != 0)
-                status = -1;
+            copy_to_user(cr3, req.out_len_ptr, &bl64, sizeof(bl64));
         }
         kfree(buf);
         frame->rax = (uint64_t)status;

@@ -40,9 +40,7 @@ static VfsNode *g_root = 0;
 static Spinlock g_vfs_lock = {0};
 static VfsNode  g_disk_list_nodes[VFS_MAX_CHILDREN];
 static VfsNode  g_disk_file_node;
-#define DISK_BUF_RING 4
-static uint8_t *g_disk_file_bufs[DISK_BUF_RING];
-static int      g_disk_buf_idx = 0;
+static uint8_t *g_disk_file_buf = 0;
 
 static const char *strip_disk_prefix(const char *path)
 {
@@ -62,9 +60,6 @@ static VfsNode *alloc_node(const char *name, VfsType type, VfsNode *parent)
         return 0;
     kstrncpy(n->name, name, sizeof(n->name));
     n->type   = type;
-    n->mode   = (type == VFS_DIR) ? 0755u : 0644u;
-    n->uid    = 0;
-    n->gid    = 0;
     n->parent = parent;
     return n;
 }
@@ -198,24 +193,10 @@ VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
     uint64_t f = spinlock_acquire(&g_vfs_lock);
     VfsNode *existing = vfs_resolve(path);
     if (existing) {
-        if (existing->type != VFS_FILE || size == (size_t)-1) {
-            spinlock_release(&g_vfs_lock, f);
-            return 0;
-        }
-        uint8_t *buf = (uint8_t *)kmalloc(size + 1);
-        if (!buf) {
-            spinlock_release(&g_vfs_lock, f);
-            return 0;
-        }
-        if (size > 0 && data)
-            kmemcpy(buf, data, size);
-        buf[size] = '\0';
-        if (existing->data)
-            kfree(existing->data);
-        existing->data     = buf;
-        existing->size     = size;
-        existing->capacity = size + 1;
         spinlock_release(&g_vfs_lock, f);
+        if (existing->type != VFS_FILE)
+            return 0;
+        vfs_write_file(path, data, size);
         return existing;
     }
     VfsNode *parent = 0;
@@ -255,7 +236,7 @@ int vfs_write_file(const char *path, const void *data, size_t size)
         spinlock_release(&g_vfs_lock, f);
         return vfs_create_file(path, data, size) ? 0 : -1;
     }
-    if (file->type != VFS_FILE || size == (size_t)-1) {
+    if (file->type != VFS_FILE) {
         spinlock_release(&g_vfs_lock, f);
         return -1;
     }
@@ -284,15 +265,11 @@ int vfs_read_file(const char *path, const void **data_out, size_t *size_out)
         size_t sz = 0;
         if (fat32_read_file(disk_rel, &buf, &sz) != 0)
             return -1;
-        uint64_t f = spinlock_acquire(&g_vfs_lock);
-        int slot = g_disk_buf_idx;
-        g_disk_buf_idx = (g_disk_buf_idx + 1) % DISK_BUF_RING;
-        if (g_disk_file_bufs[slot])
-            kfree(g_disk_file_bufs[slot]);
-        g_disk_file_bufs[slot] = buf;
-        if (data_out) *data_out = g_disk_file_bufs[slot];
+        if (g_disk_file_buf)
+            kfree(g_disk_file_buf);
+        g_disk_file_buf = buf;
+        if (data_out) *data_out = g_disk_file_buf;
         if (size_out) *size_out = sz;
-        spinlock_release(&g_vfs_lock, f);
         return 0;
     }
     uint64_t f = spinlock_acquire(&g_vfs_lock);
@@ -340,16 +317,13 @@ int vfs_list(const char *dir_path, VfsNode **out_nodes, int max_out)
         int n = fat32_list(disk_rel, items, cap);
         if (n < 0)
             return -1;
-        uint64_t f = spinlock_acquire(&g_vfs_lock);
         for (int i = 0; i < n; ++i) {
             kmemset(&g_disk_list_nodes[i], 0, sizeof(VfsNode));
             kstrncpy(g_disk_list_nodes[i].name, items[i].name, VFS_MAX_NAME);
             g_disk_list_nodes[i].type = items[i].is_dir ? VFS_DIR : VFS_FILE;
-            g_disk_list_nodes[i].mode = items[i].is_dir ? 0755u : 0644u;
             g_disk_list_nodes[i].size = items[i].size;
             out_nodes[i] = &g_disk_list_nodes[i];
         }
-        spinlock_release(&g_vfs_lock, f);
         return n;
     }
     uint64_t f = spinlock_acquire(&g_vfs_lock);
@@ -378,10 +352,6 @@ int vfs_delete(const char *path)
         return -1;
     }
     VfsNode *parent = node->parent;
-    if (!parent) {
-        spinlock_release(&g_vfs_lock, f);
-        return -1;
-    }
     for (int i = 0; i < parent->child_count; ++i) {
         if (parent->children[i] == node) {
             for (int j = i; j + 1 < parent->child_count; ++j)

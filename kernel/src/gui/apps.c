@@ -40,33 +40,19 @@ static int  g_ide_len = 0;
 static char g_ide_status[96] = "Ready (Click Build CC then Run ELF)";
 static int  g_ide_status_err = 0;
 
-/* --- Web Browser state (Enhanced) --- */
-#define BROWSER_RAW_CAP 32768
-#define MAX_BROWSER_LINKS 48
-#define MAX_BROWSER_IMGS 16
-
+/* --- Web Browser state --- */
+#define BROWSER_RAW_CAP 8192
 typedef struct {
     int32_t x, y, w, h;
-    char    href[256];
-    int     is_active;
+    char    href[128];
 } BrowserLink;
 
-typedef struct {
-    char    src[256];
-    int32_t x, y, w, h;
-} BrowserImg;
-
-static char g_url[256] = "file:///ramdisk/welcome.html";
-static int  g_url_len = 29;
-static char *g_page_raw = 0;
-static int  g_page_raw_len = 0;
-static char g_page_status[96] = "Local VFS";
-static BrowserLink g_links[MAX_BROWSER_LINKS];
-static BrowserImg g_imgs[MAX_BROWSER_IMGS];
+static char g_url[160] = "file:///home/welcome.html";
+static int  g_url_len = 25;
+static char g_page_raw[BROWSER_RAW_CAP];
+static char g_page_status[64] = "Local VFS";
+static BrowserLink g_links[12];
 static int  g_link_count = 0;
-static int  g_img_count = 0;
-static int  g_scroll_y = 0;
-static int32_t g_viewport_h = 0;
 
 /* --- Gemini AI state --- */
 static char g_gem_prompt[256] = "Write a C program printing counter 1..5 with print_int";
@@ -139,16 +125,6 @@ void apps_browser_open(const char *url)
     if (!url || !url[0]) return;
     kstrncpy(g_url, url, sizeof(g_url));
     g_url_len = (int)kstrlen(g_url);
-    g_scroll_y = 0;
-
-    if (!g_page_raw) {
-        g_page_raw = (char *)kmalloc(BROWSER_RAW_CAP);
-        if (!g_page_raw) return;
-    }
-
-    g_link_count = 0;
-    g_img_count = 0;
-    g_page_raw_len = 0;
 
     if (kstrncmp(url, "file://", 7) == 0) {
         const char *vpath = url + 7;
@@ -158,32 +134,23 @@ void apps_browser_open(const char *url)
             size_t cp = (sz >= BROWSER_RAW_CAP) ? (BROWSER_RAW_CAP - 1) : sz;
             kmemcpy(g_page_raw, data, cp);
             g_page_raw[cp] = '\0';
-            g_page_raw_len = (int)cp;
-            ksnprintf(g_page_status, sizeof(g_page_status), "File (%llu B)", (unsigned long long)sz);
+            ksnprintf(g_page_status, sizeof(g_page_status), "Local VFS (%llu B)", (unsigned long long)sz);
         } else {
-            ksnprintf(g_page_raw, BROWSER_RAW_CAP,
-                      "<h1>404 Not Found</h1><p>File not found: %s</p>"
-                      "<p><a href=\"file:///home/welcome.html\">Go to Home</a></p>", vpath);
-            g_page_raw_len = (int)kstrlen(g_page_raw);
+            ksnprintf(g_page_raw, BROWSER_RAW_CAP, "<h1>404 Not Found</h1><p>VFS file %s missing.</p>", vpath);
             kstrncpy(g_page_status, "VFS 404", sizeof(g_page_status));
         }
         return;
     }
 
     size_t blen = 0;
-    int code = net_http_get(url, g_page_raw, BROWSER_RAW_CAP - 1, &blen);
+    int code = net_http_get(url, g_page_raw, BROWSER_RAW_CAP, &blen);
     if (code < 0) {
         ksnprintf(g_page_raw, BROWSER_RAW_CAP,
-                  "<h1>Connection Error</h1>"
-                  "<p>Failed to load <b>%s</b></p>"
-                  "<p>Error code: %d</p>"
-                  "<p><a href=\"file:///home/welcome.html\">Back to Home</a></p>",
+                  "<h1>Connection Failed</h1><p>Could not load %s (err=%d).</p>"
+                  "<p>Check NIC / DHCP / DNS or try <a href=\"file:///home/welcome.html\">Startpage</a>.</p>",
                   url, code);
-        g_page_raw_len = (int)kstrlen(g_page_raw);
-        ksnprintf(g_page_status, sizeof(g_page_status), "Error %d", code);
+        ksnprintf(g_page_status, sizeof(g_page_status), "Error (%d)", code);
     } else {
-        g_page_raw_len = (int)blen;
-        g_page_raw[blen] = '\0';
         ksnprintf(g_page_status, sizeof(g_page_status), "HTTP %d (%llu B)", code, (unsigned long long)blen);
     }
 }
@@ -506,11 +473,6 @@ static void draw_browser_img(int32_t x, int32_t y, int32_t max_w, int32_t max_h,
 /* ==================== WEB BROWSER RENDER & EVENTS ==================== */
 void apps_draw_browser(int32_t x, int32_t y, int32_t w, int32_t h, int focused, int32_t mx, int32_t my)
 {
-    (void)g_imgs;      /* Reserved for future image gallery */
-    (void)g_img_count;
-    (void)g_scroll_y;
-    (void)g_viewport_h;
-    
     int32_t cx = x + 10;
     int32_t cy = y + TITLEBAR_H + 8;
     int32_t cw = w - 20;
@@ -532,9 +494,6 @@ void apps_draw_browser(int32_t x, int32_t y, int32_t w, int32_t h, int focused, 
     fb_fill_rect((uint32_t)cx, (uint32_t)cy, (uint32_t)cw, (uint32_t)view_h, 0x0B1424);
     fb_draw_rect((uint32_t)cx, (uint32_t)cy, (uint32_t)cw, (uint32_t)view_h, COL_WIN_BORDER);
 
-    if (!g_page_raw) return;
-    (void)g_page_raw_len;
-    
     /* Lightweight HTML parser + word-wrapped renderer */
     g_link_count = 0;
     int32_t rx = cx + 10, ry = cy + 8;
@@ -542,7 +501,7 @@ void apps_draw_browser(int32_t x, int32_t y, int32_t w, int32_t h, int focused, 
     int32_t max_ry = cy + view_h - 18;
     uint32_t cur_col = COL_TEXT;
     int in_link = 0, skip_head = 0;
-    char cur_href[256] = "";
+    char cur_href[128] = "";
     int32_t link_x0 = rx;
 
     const char *p = g_page_raw;
@@ -640,7 +599,7 @@ void apps_draw_browser(int32_t x, int32_t y, int32_t w, int32_t h, int focused, 
                     hf++;
                 }
             } else if (kstrncmp(tag, "/a", 2) == 0 && in_link) {
-                if (g_link_count < MAX_BROWSER_LINKS && rx > link_x0 && cur_href[0]) {
+                if (g_link_count < 12 && rx > link_x0 && cur_href[0]) {
                     fb_fill_rect((uint32_t)link_x0, (uint32_t)(ry + 15), (uint32_t)(rx - link_x0), 1, COL_ACCENT);
                     BrowserLink *lnk = &g_links[g_link_count++];
                     lnk->x = link_x0; lnk->y = ry; lnk->w = rx - link_x0; lnk->h = 17;
