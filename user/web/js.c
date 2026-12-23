@@ -44,6 +44,8 @@ static JSClassID g_node_class;
 typedef struct Item { struct Item *next; char *origin, *key, *value; } Item;
 static Item *g_store;
 static size_t g_store_bytes;
+typedef struct SessionItem { struct SessionItem *next; void *page; char *key, *value; } SessionItem;
+static SessionItem *g_session_store;
 
 static void origin_of(const char *url, char *out, size_t cap)
 {
@@ -616,12 +618,131 @@ FN(f_resolve)
     return bad ? JS_NULL : JS_NewString(cx, u);
 }
 
+static int canvas_hex(char c)
+{
+    c = (char)lc(c);
+    if (is_digit(c)) return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static uint32_t canvas_parse_color(const char *s)
+{
+    if (!s) return 0xFF000000u;
+    if (*s == '#') {
+        s++;
+        size_t n = strlen(s);
+        if (n == 3) {
+            uint32_t r = (uint32_t)canvas_hex(s[0]) * 17u;
+            uint32_t g = (uint32_t)canvas_hex(s[1]) * 17u;
+            uint32_t b = (uint32_t)canvas_hex(s[2]) * 17u;
+            return 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+        if (n == 6) {
+            uint32_t r = (uint32_t)canvas_hex(s[0]) * 16u + canvas_hex(s[1]);
+            uint32_t g = (uint32_t)canvas_hex(s[2]) * 16u + canvas_hex(s[3]);
+            uint32_t b = (uint32_t)canvas_hex(s[4]) * 16u + canvas_hex(s[5]);
+            return 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+    if (!strcmp(s, "transparent")) return 0;
+    if (!strcmp(s, "white")) return 0xFFFFFFFFu;
+    if (!strcmp(s, "red")) return 0xFFFF0000u;
+    if (!strcmp(s, "green")) return 0xFF008000u;
+    if (!strcmp(s, "blue")) return 0xFF0000FFu;
+    if (!strcmp(s, "yellow")) return 0xFFFFFF00u;
+    if (!strcmp(s, "black")) return 0xFF000000u;
+    return 0xFF000000u;
+}
+
+/* canvas(node, op, x, y, w, h, style): 0 clear, 1 fill, 2 stroke */
+FN(f_canvas)
+{
+    Js *j = self(cx);
+    (void)self_v;
+    if (argc < 3) return JS_UNDEFINED;
+    Node *n = nd(argv[0]);
+    if (!n || n->tag != T_canvas) return JS_UNDEFINED;
+    int op = 0;
+    JS_ToInt32(cx, &op, argv[1]);
+    double x = 0, y = 0, w = 0, h = 0;
+    JS_ToFloat64(cx, &x, argv[2]);
+    JS_ToFloat64(cx, &y, argv[3]);
+    if (argc > 4) JS_ToFloat64(cx, &w, argv[4]);
+    if (argc > 5) JS_ToFloat64(cx, &h, argv[5]);
+    const char *style = argc > 6 && JS_IsString(argv[6]) ? JS_ToCString(cx, argv[6]) : 0;
+    const char *aw = attr(n, "width"), *ah = attr(n, "height");
+    uint32_t cw = aw && is_digit(*aw) ? (uint32_t)atoi(aw) : 300u;
+    uint32_t ch = ah && is_digit(*ah) ? (uint32_t)atoi(ah) : 150u;
+    if (!n->canvas_px || n->canvas_w != cw || n->canvas_h != ch) {
+        free(n->canvas_px);
+        if (cw == 0 || ch == 0 || cw > 4096u || ch > 4096u || (size_t)cw * ch > 16u << 20)
+            n->canvas_px = 0;
+        else
+            n->canvas_px = (uint32_t *)calloc((size_t)cw * ch, sizeof(uint32_t));
+        n->canvas_w = cw;
+        n->canvas_h = ch;
+    }
+    if (n->canvas_px) {
+        int ix = x < 0 ? 0 : (int)x;
+        int iy = y < 0 ? 0 : (int)y;
+        int iw = (int)w;
+        int ih = (int)h;
+        if (op == 0) { iw = (int)cw; ih = (int)ch; ix = iy = 0; }
+        if (iw < 0) iw = 0;
+        if (ih < 0) ih = 0;
+        uint32_t color = canvas_parse_color(style);
+        for (int py = iy; py < iy + ih && py >= 0 && py < (int)ch; ++py)
+            for (int px = ix; px < ix + iw && px >= 0 && px < (int)cw; ++px)
+                n->canvas_px[(size_t)py * cw + px] = op == 0 ? 0 : color;
+        if (op == 2) {
+            int right = ix + iw, bottom = iy + ih;
+            for (int px = ix; px < right && px >= 0 && px < (int)cw; ++px) {
+                if (iy >= 0 && iy < (int)ch) n->canvas_px[(size_t)iy * cw + px] = color;
+                if (bottom - 1 >= 0 && bottom - 1 < (int)ch) n->canvas_px[(size_t)(bottom - 1) * cw + px] = color;
+            }
+            for (int py = iy; py < bottom && py >= 0 && py < (int)ch; ++py) {
+                if (ix >= 0 && ix < (int)cw) n->canvas_px[(size_t)py * cw + ix] = color;
+                if (right - 1 >= 0 && right - 1 < (int)cw) n->canvas_px[(size_t)py * cw + right - 1] = color;
+            }
+        }
+        host_dirty(j->page, 0);
+    }
+    JS_FreeCString(cx, style);
+    return JS_UNDEFINED;
+}
+
 /* store(op, key, value): 0 get, 1 set, 2 remove, 3 all names, 4 clear */
 FN(f_store)
 {
     Js *j = self(cx);
-    char org[300];
     int op = 0;
+    JS_ToInt32(cx, &op, argv[0]);
+    if (op >= 5) {
+        op -= 5;
+        const char *k = argc > 1 ? JS_ToCString(cx, argv[1]) : 0;
+        const char *v = argc > 2 ? JS_ToCString(cx, argv[2]) : 0;
+        JSValue r = op == 3 ? JS_NewArray(cx) : op == 0 ? JS_NULL : JS_UNDEFINED;
+        uint32_t i = 0;
+        for (SessionItem **at = &g_session_store; *at;) {
+            SessionItem *x = *at;
+            if (x->page != j->page || (op != 3 && op != 4 && (!k || strcmp(x->key, k)))) { at = &x->next; continue; }
+            if (op == 0) { r = JS_NewString(cx, x->value); break; }
+            if (op == 3) { JS_SetPropertyUint32(cx, r, i++, JS_NewString(cx, x->key)); at = &x->next; continue; }
+            *at = x->next;
+            free(x->key); free(x->value); free(x);
+            if (op != 4) break;
+        }
+        if (op == 1 && k && v) {
+            SessionItem *x = (SessionItem *)xmalloc(sizeof(SessionItem));
+            *x = (SessionItem){ g_session_store, j->page, strdup(k), strdup(v) };
+            g_session_store = x;
+        }
+        JS_FreeCString(cx, k);
+        JS_FreeCString(cx, v);
+        return r;
+    }
+    char org[300];
     uint32_t i = 0;
     (void)self_v;
     JS_ToInt32(cx, &op, argv[0]);
@@ -874,7 +995,7 @@ Js *js_open(void *page, Doc *d, const char *url)
         { "walk", f_walk, 2 }, { "kids", f_kids, 2 }, { "name", f_name, 1 }, { "doc", f_doc, 1 }, { "create", f_create, 2 }, { "attr", f_attr, 2 },
         { "attrs", f_attrs, 1 }, { "text", f_text, 1 }, { "insert", f_insert, 3 }, { "remove", f_remove, 1 }, { "clone", f_clone, 2 }, { "html", f_html, 2 },
         { "parse", f_parse, 2 }, { "query", f_query, 4 }, { "by", f_by_id, 3 }, { "rect", f_rect, 1 }, { "view", f_view, 0 }, { "computed", f_computed, 2 },
-        { "state", f_state, 2 }, { "act", f_act, 1 }, { "resolve", f_resolve, 2 }, { "store", f_store, 1 }, { "net", f_net, 6 }, { "decode", f_decode, 1 }, { "encode", f_encode, 1 } };
+        { "state", f_state, 2 }, { "act", f_act, 1 }, { "resolve", f_resolve, 2 }, { "store", f_store, 1 }, { "canvas", f_canvas, 3 }, { "net", f_net, 6 }, { "decode", f_decode, 1 }, { "encode", f_encode, 1 } };
     JSContext *cx = j->cx;
     j->api = JS_NewObject(cx);
     j->fire = j->tick = j->netdone = j->proto = j->wants = JS_UNDEFINED;

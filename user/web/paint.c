@@ -603,9 +603,20 @@ static void paint_replaced(const Canvas *c, const Box *b, float x, float y, floa
         static const char *const what[] = { "Video", "Audio", "Eingebettete Seite", "Interaktiver Inhalt" };
         const char *t = what[n->tag == T_video ? 0 : n->tag == T_audio ? 1 : n->tag == T_canvas ? 3 : 2];
         Canvas k = clip_to(c, cx, cy, cw, ch);
-        cv_fill(c, cx, cy, cw, ch, fade(0xFFEAECF0, op));
-        float w = font_width(s, t, (int)strlen(t));
-        cv_text(&k, s, cx + fmax2((cw - w) / 2, 2), cy + ch / 2 + s->font_px * 0.35f, t, (int)strlen(t), fade(0xFF54595D, op));
+        if (n->tag == T_canvas && n->canvas_px && n->canvas_w && n->canvas_h) {
+            for (int py = 0; py < (int)ch; ++py) {
+                int sy = py * (int)n->canvas_h / (int)ch;
+                for (int px = 0; px < (int)cw; ++px) {
+                    int sx = px * (int)n->canvas_w / (int)cw;
+                    uint32_t col = n->canvas_px[(size_t)sy * n->canvas_w + sx];
+                    if (col) cv_fill(c, cx + px, cy + py, 1, 1, fade(col, op));
+                }
+            }
+        } else {
+            cv_fill(c, cx, cy, cw, ch, fade(0xFFEAECF0, op));
+            float w = font_width(s, t, (int)strlen(t));
+            cv_text(&k, s, cx + fmax2((cw - w) / 2, 2), cy + ch / 2 + s->font_px * 0.35f, t, (int)strlen(t), fade(0xFF54595D, op));
+        }
     }
 }
 

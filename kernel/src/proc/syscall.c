@@ -935,7 +935,7 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         if (ticks_wait == 0) ticks_wait = 1;
         __asm__ volatile("cli");
         cur->wake_tick = timer_ticks() + ticks_wait;
-        cur->state     = TASK_SLEEPING;
+        cur->state     = TASK_BLOCKED;
         frame->rax     = 0;
         return sched_schedule(frame);
     }

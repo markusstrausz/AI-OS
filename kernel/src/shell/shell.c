@@ -230,10 +230,12 @@ static void build_path(const char *cwd, const char *arg, char *out, size_t out_c
 
 static const char *task_state_str(TaskState s) {
     switch (s) {
+        case TASK_CREATED: return "CREATED";
         case TASK_READY: return "READY";
         case TASK_RUNNING: return "RUN";
-        case TASK_SLEEPING: return "SLEEP";
-        case TASK_DEAD: return "DEAD";
+        case TASK_BLOCKED: return "BLOCKED";
+        case TASK_TERMINATING: return "TERM";
+        case TASK_TERMINATED: return "TERM'D";
         default: return "UNUSED";
     }
 }
@@ -314,7 +316,7 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
 
     if (kstrcmp(cmd, "help") == 0) {
         sh_puts(st,
-            "MariniOS v1.0 Commands:\n"
+            "MariniOS v1.2 Commands:\n"
             "  help / about      Help / System overview\n"
             "  ls/cd/pwd/cat     Browse VFS (/ramdisk, /home, /disk, /bin)\n"
             "  write/mkdir/rm    Edit files; sync saves to AHCI/NVMe disk\n"
@@ -332,7 +334,7 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
             "  format fat32 / sync         Erase built-in disk (asks first) / save /home\n"
             "  install [format]            Install MariniOS on the built-in disk (asks first)\n"
             "  env / export K=V / cmd &    Environment vars & background tasks\n"
-            "  ps / kill / reap  Tasks & memory / terminate / clear dead\n"
+            "  ps / kill / forcekill / reap  Tasks / normal / forced / clear dead\n"
             "  crashes/crashtest Ring-3 crash log & live fault isolation test\n"
             "  cpuinfo / mem     SMP AP cores & PMM/Heap memory stats\n"
             "  ifconfig / dhcp   NIC (e1000/rtl8139) & DHCP lease\n"
@@ -458,18 +460,92 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         if (vfs_delete(path) != 0) {
             sh_puts(st, "rm: failed (missing or non-empty dir)\n");
         }
+    } else if (kstrcmp(cmd, "pstest") == 0) {
+        int pass = 0, fail = 0;
+        uint32_t pid[5];
+        for (int i = 0; i < 5; ++i) {
+            int launched = elf_exec("/bin/counter.elf", "counter");
+            pid[i] = launched > 0 ? (uint32_t)launched : 0;
+            if (!pid[i]) ++fail;
+            for (int j = 0; j < i && pid[i]; ++j)
+                if (pid[j] == pid[i]) ++fail;
+        }
+        if (fail == 0) {
+            ++pass;
+            sh_puts(st, "[PTEST] five unique counter instances launched\n");
+        } else {
+            sh_puts(st, "[PTEST] FAIL unique counter instances\n");
+        }
+
+        if (pid[1] && sched_request_exit(pid[1]) == 0) {
+            sched_sleep_ms(30);
+            sched_reap_dead();
+            if (!sched_is_pid_alive(pid[1])) {
+                ++pass;
+                sh_puts(st, "[PTEST] normal termination request completed\n");
+            } else {
+                ++fail;
+                sh_puts(st, "[PTEST] FAIL normal termination request\n");
+            }
+        } else {
+            ++fail;
+            sh_puts(st, "[PTEST] FAIL normal termination request submission\n");
+        }
+
+        if (pid[2] && sched_force_kill(pid[2]) == 0 &&
+            !sched_is_pid_alive(pid[2]) &&
+            pid[0] && sched_is_pid_alive(pid[0]) &&
+            pid[4] && sched_is_pid_alive(pid[4])) {
+            ++pass;
+            sh_puts(st, "[PTEST] one instance stopped; others remain alive\n");
+        } else {
+            ++fail;
+            sh_puts(st, "[PTEST] FAIL isolated instance termination\n");
+        }
+
+        for (int i = 0; i < 5; ++i)
+            if (pid[i] && sched_is_pid_alive(pid[i]))
+                (void)sched_force_kill(pid[i]);
+        sched_reap_dead();
+
+        int protected_ok = sched_force_kill(0) < 0 && sched_force_kill(1) < 0;
+        if (protected_ok) ++pass;
+        else ++fail;
+
+        int stress_fail = 0;
+        for (int i = 0; i < 100; ++i) {
+            int p = elf_exec("/bin/counter.elf", "counter-stress");
+            if (p <= 0 || sched_force_kill((uint32_t)p) != 0) {
+                stress_fail = 1;
+                break;
+            }
+        }
+        sched_reap_dead();
+        if (!stress_fail) ++pass;
+        else ++fail;
+        ksnprintf(line, sizeof(line),
+                  "[PTEST] complete pass=%d fail=%d protected=%s stress=%s\n",
+                  pass, fail, protected_ok ? "ok" : "fail",
+                  stress_fail ? "fail" : "100-cycle-ok");
+        sh_puts(st, line);
+        serial_printf("[PTEST] summary pass=%d fail=%d\n", pass, fail);
     } else if (kstrcmp(cmd, "ps") == 0) {
         Task tasks[16];
         int n = sched_snapshot(tasks, 16);
-        sh_puts(st, "  PID  MODE   STATE   MEM(K)   TICKS    NAME\n");
+        sh_puts(st, "  PID  MODE   STATE   MEM(K)   CPU%  INST  NAME\n");
         for (int i = 0; i < n; i++) {
             uint64_t kb = tasks[i].mem_bytes / 1024ULL;
-            ksnprintf(line, sizeof(line), "  %-4u %-6s %-7s %-8llu %-8llu %s\n",
+            int instances = 0;
+            for (int j = 0; j < n; j++)
+                if (kstrcmp(tasks[j].name, tasks[i].name) == 0)
+                    ++instances;
+            ksnprintf(line, sizeof(line), "  %-4u %-6s %-7s %-8llu %-5llu %-5d %s\n",
                       tasks[i].pid,
                       tasks[i].is_user ? "Ring3" : "Ring0",
                       task_state_str(tasks[i].state),
                       (unsigned long long)kb,
-                      (unsigned long long)tasks[i].ticks_run,
+                      (unsigned long long)tasks[i].cpu_percent,
+                      instances,
                       tasks[i].name);
             sh_puts(st, line);
         }
@@ -1134,14 +1210,27 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         for (int i = 0; arg[i] >= '0' && arg[i] <= '9'; i++) {
             pid = pid * 10u + (uint32_t)(arg[i] - '0');
         }
-        int rc = sched_kill(pid);
+        int rc = sched_request_exit(pid);
         if (rc == 0) {
-            ksnprintf(line, sizeof(line), "Terminated PID %u\n", pid);
+            ksnprintf(line, sizeof(line), "Termination requested for PID %u\n", pid);
             sh_puts(st, line);
         } else {
             ksnprintf(line, sizeof(line), "kill: cannot terminate PID %u (protected or missing)\n", pid);
             sh_puts(st, line);
         }
+    } else if (kstrcmp(cmd, "forcekill") == 0) {
+        char arg[24];
+        next_token(&p, arg, sizeof(arg));
+        if (arg[0] < '0' || arg[0] > '9') {
+            sh_puts(st, "Usage: forcekill <pid>\n");
+            return;
+        }
+        uint32_t pid = 0;
+        for (int i = 0; arg[i] >= '0' && arg[i] <= '9'; i++)
+            pid = pid * 10u + (uint32_t)(arg[i] - '0');
+        int rc = sched_force_kill(pid);
+        ksnprintf(line, sizeof(line), rc == 0 ? "Force-terminated PID %u\n" : "forcekill: cannot terminate PID %u (protected or missing)\n", pid);
+        sh_puts(st, line);
     } else if (kstrcmp(cmd, "reap") == 0) {
         sched_reap_dead();
         sh_puts(st, "Reaped dead task slots and freed kernel stacks\n");
@@ -1444,7 +1533,7 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         uint64_t used_mb = (pmm_used_pages_count() * 4ULL) / 1024ULL;
         uint64_t free_mb = (pmm_free_pages_count() * 4ULL) / 1024ULL;
         sh_puts(st,
-            "    /\\      MariniOS v1.0 x86-64 (Markus + Gemini // Prism Glass)\n"
+            "    /\\      MariniOS v1.2 x86-64 (Markus + Gemini // Prism Glass)\n"
             "   /  \\     -----------------------------------------------------\n");
         ksnprintf(line, sizeof(line), "  / /\\ \\    CPUs:    %u / %u cores online | SYSCALL/SYSRET: %s\n",
                   (unsigned)smp_online_count(), (unsigned)smp_cpu_count(),
@@ -1762,13 +1851,13 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         }
         const char *lconf =
             "timeout: 2\n\n"
-            "/MariniOS v1.0 (Installed on Disk)\n"
+            "/MariniOS v1.2 (Installed on Disk)\n"
             "protocol: limine\n"
             "path: boot():/boot/kernel.elf\n"
             "module_path: boot():/boot/initrd.tar\n"
             "resolution: 1280x800x32\n";
         if (vfs_write_file("/disk/boot/limine/limine.conf", lconf, kstrlen(lconf)) != 0) ok = 0;
-        const char *inst_txt = "MariniOS v1.0 installed cleanly onto /disk (UEFI + Limine)!\n";
+        const char *inst_txt = "MariniOS v1.2 installed cleanly onto /disk (UEFI + Limine)!\n";
         (void)vfs_write_file("/disk/home/installed.txt", inst_txt, kstrlen(inst_txt));
 
         if (ok) {
@@ -1784,9 +1873,10 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         }
     } else if (kstrcmp(cmd, "about") == 0) {
         sh_puts(st,
-            "MariniOS v1.0 (Markus + Gemini x86-64 OS + C-Compiler + IDE + Browser + Audio Studio)\n"
+            "MariniOS v1.2 (Markus + Gemini x86-64 OS + C-Compiler + IDE + Browser + Audio Studio)\n"
             "Features: SMP LAPIC, 2M VMM (W^X/NX), SYSCALL/SYSRET, AHCI+NVMe, USB3 xHCI,\n"
-            "          e1000/RTL8139 DHCP/DNS/NTP/TCP/TLS1.2/HTTPD, AC97, CC, C-IDE, GUI\n");
+            "          e1000/RTL8139, DHCP/DNS/NTP/TCP, TLS 1.2/1.3, HTTPD, AC97,\n"
+            "          C-Compiler, C-IDE, MariniWeb, Task Manager, Crash Manager, GUI\n");
     } else {
         size_t cl = kstrlen(cmd);
         char binp[96];

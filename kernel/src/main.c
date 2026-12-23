@@ -230,7 +230,7 @@ void kmain(void)
 {
     serial_init();
     serial_puts("\n========================================\n");
-    serial_puts("MariniOS v1.0 (x86-64 SMP + USB + AHCI/NVMe + Net + Audio)\n");
+    serial_puts("MariniOS v1.2 (x86-64 SMP + USB + AHCI/NVMe + Net + Audio)\n");
     serial_puts("========================================\n");
 
     if (!LIMINE_BASE_REVISION_SUPPORTED)
@@ -250,7 +250,7 @@ void kmain(void)
         fb_fill_rect(0, 0, (uint32_t)fbw, 48, 0xFF162B4D);
         fb_fill_rect(0, 48, (uint32_t)fbw, 2, 0xFF38BDF8);
         fb_set_color(0xFF7DD3FC, 0xFF162B4D);
-        fb_puts(" MariniOS v1.0  |  x86-64 SMP + xHCI USB + AHCI/NVMe + Net + Audio + GUI");
+        fb_puts(" MariniOS v1.2  |  x86-64 SMP + xHCI USB + AHCI/NVMe + Net + Audio + GUI");
         fb_set_color(0xFFE6EDF3, 0xFF0B1220);
         fb_puts("\n\n\n");
     }

@@ -493,7 +493,7 @@ void vfs_init(void)
     vfs_mkdir("/disk");
 
     const char *readme =
-        "MariniOS v1.0 - Eigenentwickeltes 64-Bit x86-64 Betriebssystem (Markus + Gemini)\n"
+        "MariniOS v1.2 - Eigenentwickeltes 64-Bit x86-64 Betriebssystem (Markus + Gemini)\n"
         "------------------------------------------------------------------------------\n"
         "Architektur: Higher-Half Monolithic Kernel (Limine + UEFI/BIOS)\n"
         "Speicher:    PMM + VMM (4-Level Paging, W^X) + Kernel Heap\n"

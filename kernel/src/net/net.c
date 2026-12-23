@@ -882,7 +882,8 @@ static void handle_ipv4(const uint8_t *frame, const uint8_t *payload, size_t len
         } else if (sport == 53) {
             handle_dns_rx(upay, ulen);
         } else if (sport == 123 && ulen >= 48) {
-            if (g_ntp_wait_ip != 0 && ip->src_ip == g_ntp_wait_ip &&
+            if (g_ntp_wait_ip != 0 &&
+                (ip->src_ip == g_ntp_wait_ip || ip->src_ip == g_gw_ip) &&
                 (upay[0] & 0x38u) == 0x20u && (upay[0] & 0x07u) == 4u &&
                 upay[1] != 0 && upay[1] <= 15) {
                 uint32_t ntp_sec = ((uint32_t)upay[40] << 24)

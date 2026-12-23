@@ -332,7 +332,13 @@ tag('HTMLStyleElement', 'style', reflect(class extends HTMLElement { get sheet()
 G.CSSStyleSheet = class { constructor() { const e = document.createElement('style'); def(this, { _el: e }); } get cssRules() { return []; } insertRule(r) { this._el.append(r); return 0; } replaceSync(t) { this._el.textContent = t; } replace(t) { this._el.textContent = t; return Promise.resolve(this); } };
 tag('HTMLTemplateElement', 'template', class extends HTMLElement { get content() { if (!this._ct) { const f = N.create('', 2); while (this.firstChild) N.insert(f, this.firstChild, null); def(this, { _ct: f }); } return this._ct; } get innerHTML() { return N.html(this.content, false); } set innerHTML(v) { const f = this.content; while (f.firstChild) N.remove(f.firstChild); N.insert(f, N.parse(str(v), false), null); } cloneNode(d) { const c = N.clone(this, false); if (d) N.insert(c, N.clone(this.content, true), null); return c; } });
 tag('HTMLIFrameElement', 'iframe frame', reflect(class extends HTMLElement { get contentWindow() { return null; } get contentDocument() { return null; } }, ['name', 'width', 'height', 'allow', 'srcdoc', 'loading', 'referrerPolicy'], ['allowFullscreen'], [], ['src']));
-tag('HTMLCanvasElement', 'canvas', class extends HTMLElement { get width() { return parseInt(N.attr(this, 'width')) || 300; } set width(v) { this.setAttribute('width', v); } get height() { return parseInt(N.attr(this, 'height')) || 150; } set height(v) { this.setAttribute('height', v); } getContext() { return null; } toDataURL() { return 'data:,'; } toBlob(f) { setTimeout(() => f(null), 0); } });
+tag('HTMLCanvasElement', 'canvas', class extends HTMLElement {
+  constructor() { super(); def(this, { _ctx: null }); }
+  get width() { return parseInt(N.attr(this, 'width')) || 300; } set width(v) { this.setAttribute('width', v); }
+  get height() { return parseInt(N.attr(this, 'height')) || 150; } set height(v) { this.setAttribute('height', v); }
+  getContext(t) { if (t !== '2d') return null; if (!this._ctx) { const e = this; this._ctx = { fillStyle: '#000000', strokeStyle: '#000000', clearRect(x,y,w,h) { N.canvas(e, 0, x,y,w,h,''); }, fillRect(x,y,w,h) { N.canvas(e, 1, x,y,w,h,this.fillStyle); }, strokeRect(x,y,w,h) { N.canvas(e, 2, x,y,w,h,this.strokeStyle); } }; } return this._ctx; }
+  toDataURL() { return 'data:,'; } toBlob(f) { setTimeout(() => f(null), 0); }
+});
 class HTMLMediaElement extends HTMLElement { play() { return Promise.reject(new DOMException('not supported', 'NotSupportedError')); } pause() {} load() {} canPlayType() { return ''; } get paused() { return true; } get ended() { return false; } get duration() { return NaN; } get currentTime() { return 0; } set currentTime(v) {} get readyState() { return 0; } get networkState() { return 3; } get buffered() { return { length: 0 }; } addTextTrack() { return {}; } get textTracks() { return list([]); } }
 reflect(HTMLMediaElement, ['preload', 'poster', 'crossOrigin'], ['controls', 'autoplay', 'loop', 'muted', 'playsInline'], [], ['src']); G.HTMLMediaElement = HTMLMediaElement;
 tag('HTMLVideoElement', 'video', class extends HTMLMediaElement {}); tag('HTMLAudioElement', 'audio', class extends HTMLMediaElement {}); G.Audio = function (s) { const a = document.createElement('audio'); if (s) a.src = s; return a; };
@@ -450,8 +456,24 @@ class AbortSignal extends EventTarget { constructor() { super(); this.aborted = 
 class AbortController { constructor() { this.signal = new AbortSignal(); } abort(r) { const s = this.signal; if (s.aborted) return; s.aborted = true; s.reason = r === undefined ? new DOMException('The operation was aborted.', 'AbortError') : r; s.dispatchEvent(new Event('abort')); } }
 
 // --- Storage and odds and ends ---
-const storage = mem => new Proxy(def({}, { getItem: k => mem ? mem.has(str(k)) ? mem.get(str(k)) : null : N.store(0, str(k)), setItem: (k, v) => mem ? void mem.set(str(k), str(v)) : N.store(1, str(k), str(v)), removeItem: k => mem ? void mem.delete(str(k)) : N.store(2, str(k)), clear: () => mem ? mem.clear() : N.store(4), key: i => (mem ? [...mem.keys()] : N.store(3))[i] ?? null }), {
-  get: (t, k) => k === 'length' ? (mem ? mem.size : N.store(3).length) : typeof k !== 'string' || k in t ? t[k] : t.getItem(k) ?? undefined, set: (t, k, v) => { t.setItem(k, v); return true; }, deleteProperty: (t, k) => { t.removeItem(k); return true; }, has: (t, k) => k in t || t.getItem(k) !== null, ownKeys: () => mem ? [...mem.keys()] : N.store(3), getOwnPropertyDescriptor: (t, k) => t.getItem(k) === null ? undefined : { value: t.getItem(k), enumerable: true, configurable: true, writable: true } });
+const storage = mem => {
+  const base = mem === 'session';
+  const native = (op, k, v) => N.store(base ? op + 5 : op, k, v);
+  return new Proxy(def({}, {
+    getItem: k => mem ? mem.has(str(k)) ? mem.get(str(k)) : null : native(0, str(k)),
+    setItem: (k, v) => mem ? void mem.set(str(k), str(v)) : void native(1, str(k), str(v)),
+    removeItem: k => mem ? void mem.delete(str(k)) : void native(2, str(k)),
+    clear: () => mem ? mem.clear() : base ? native(4) : native(4),
+    key: i => mem ? [...mem.keys()][i] ?? null : base ? native(3)[i] ?? null : native(3)[i] ?? null
+  }), {
+    get: (t, k) => k === 'length' ? (mem ? mem.size : native(3).length) : typeof k !== 'string' || k in t ? t[k] : t.getItem(k) ?? undefined,
+    set: (t, k, v) => { t.setItem(k, v); return true; },
+    deleteProperty: (t, k) => { t.removeItem(k); return true; },
+    has: (t, k) => k in t || t.getItem(k) !== null,
+    ownKeys: () => mem ? [...mem.keys()] : native(3),
+    getOwnPropertyDescriptor: (t, k) => t.getItem(k) === null ? undefined : { value: t.getItem(k), enumerable: true, configurable: true, writable: true }
+  });
+};
 const mql = q => { const m = new EventTarget(); getters(m, { matches: () => act(11, str(q)) }); m.media = str(q); m.onchange = null; m.addListener = m.removeListener = noop; return m; };
 class TextEncoder { get encoding() { return 'utf-8'; } encode(s = '') { return new Uint8Array(te(s)); } encodeInto(s, u) { const b = this.encode(s).subarray(0, u.length); u.set(b); return { read: s.length, written: b.length }; } }
 class TextDecoder { constructor(l = 'utf-8') { this.encoding = str(l).toLowerCase(); this.fatal = false; } decode(b) { if (!b) return ''; return td(b instanceof ArrayBuffer ? b : b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength)); } }
@@ -489,7 +511,7 @@ def(G, { Window, EventTarget, Event, Node, NodeList, HTMLCollection, CharacterDa
   scrollTo: (x, y) => act(3, typeof x === 'object' && x ? +x.top || 0 : +y || 0), scrollBy: (x, y) => act(3, N.view()[2] + (typeof x === 'object' && x ? +x.top || 0 : +y || 0)), CSS: { supports: (a, b) => act(12, b === undefined ? str(a) : '(' + a + ':' + b + ')'), escape: s => str(s).replace(/[^\w-]|^(?=\d)/g, c => c ? '\\' + c : '\\3') } });
 for (const k of ['addEventListener', 'removeEventListener', 'dispatchEvent']) def(G, { [k]: EventTarget.prototype[k].bind(G) }); // also called without window.
 G.scroll = G.scrollTo; Object.assign(G, { console, performance, navigator, history, crypto, customElements, document, onerror: null, onload: null, isSecureContext: location.protocol === 'https:', origin: location.origin, name: '', closed: false, opener: null, status: '', length: 0, devicePixelRatio: 1, screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800, colorDepth: 24, pixelDepth: 24, orientation: { type: 'landscape-primary', angle: 0, addEventListener: noop } }, visualViewport: Object.assign(new EventTarget(), { scale: 1, offsetTop: 0, offsetLeft: 0 }) });
-G.localStorage = storage(null); G.sessionStorage = storage(new Map());
+G.localStorage = storage(null); G.sessionStorage = storage('session');
 for (const k of ['window', 'self', 'top', 'parent', 'frames']) Object.defineProperty(G, k, { value: G, writable: k !== 'window', configurable: k !== 'window', enumerable: true });
 Object.defineProperty(G, 'location', { get: () => location, set: v => { location.href = v; }, enumerable: true, configurable: false });
 getters(G, { innerWidth: () => N.view()[0], innerHeight: () => N.view()[1], outerWidth: () => N.view()[0], outerHeight: () => N.view()[1] + 90, scrollX: () => 0, scrollY: () => N.view()[2], pageXOffset: () => 0, pageYOffset: () => N.view()[2], screenX: () => 0, screenY: () => 0, screenLeft: () => 0, screenTop: () => 0, frameElement: () => null });

@@ -937,6 +937,9 @@ static int64_t tls_now(void)
         if (t >= g_ca_roots_built)
             return t;
     }
+    int64_t rtc = rtc_read_unix();
+    if (rtc >= g_ca_roots_built && rtc <= 4102444800LL)
+        return rtc;
     return g_ca_roots_built - 1;
 }
 

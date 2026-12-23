@@ -1081,10 +1081,12 @@ static void draw_terminal_contents(const GuiWindow *w, int focused) {
 
 static const char *state_short(TaskState s) {
     switch (s) {
+        case TASK_CREATED: return "CREATED";
         case TASK_READY: return "READY";
         case TASK_RUNNING: return "RUN";
-        case TASK_SLEEPING: return "SLEEP";
-        case TASK_DEAD: return "DEAD";
+        case TASK_BLOCKED: return "BLOCKED";
+        case TASK_TERMINATING: return "TERM";
+        case TASK_TERMINATED: return "TERM'D";
         default: return "-";
     }
 }
@@ -1184,7 +1186,7 @@ static void draw_sysmon_contents(const GuiWindow *w, int32_t mx, int32_t my) {
     }
     cy += 34;
 
-    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, COL_WARN, 0, 1, 1, "PID  RING  STATE  MEM(KiB) TICKS   TASK");
+    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, COL_WARN, 0, 1, 1, "PID  RING  STATE   MEM(KiB) CPU%  INST  TASK");
     cy += 16;
     fb_fill_rect((uint32_t)cx, (uint32_t)cy, (uint32_t)cw, 1, th_win_border());
     cy += 5;
@@ -1199,14 +1201,19 @@ static void draw_sysmon_contents(const GuiWindow *w, int32_t mx, int32_t my) {
             fb_fill_round_rect(cx, cy - 1, cw, 17, 3, 0x1D3354);
         }
         uint64_t mem_kib = (tasks[i].mem_bytes ? tasks[i].mem_bytes : 16384ULL) / 1024ULL;
-        ksnprintf(line, sizeof(line), "%-4u %-5s %-6s %-8llu %-7llu %s",
+        int instances = 0;
+        for (int j = 0; j < n; j++)
+            if (kstrcmp(tasks[j].name, tasks[i].name) == 0)
+                ++instances;
+        ksnprintf(line, sizeof(line), "%-4u %-5s %-7s %-8llu %-4llu %-5d %s",
                   tasks[i].pid,
                   tasks[i].is_user ? "R3" : "R0",
                   state_short(tasks[i].state),
                   (unsigned long long)mem_kib,
-                  (unsigned long long)tasks[i].ticks_run,
+                  (unsigned long long)tasks[i].cpu_percent,
+                  instances,
                   tasks[i].name);
-        uint32_t col = (tasks[i].state == TASK_DEAD) ? COL_MUTED
+        uint32_t col = (tasks[i].state == TASK_TERMINATING || tasks[i].state == TASK_TERMINATED) ? COL_MUTED
                      : (tasks[i].is_user ? COL_GREEN : COL_TEXT);
         fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, col, 0, 1, 1, line);
         cy += 18;
@@ -1562,6 +1569,21 @@ static void draw_hw_contents(const GuiWindow *w, int32_t mx, int32_t my) {
     int32_t cw = w->w - 28;
     char line[96];
 
+    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, th_accent(), 0, 1, 1, "MariniOS v1.2 - x86-64 Prism-Glass-Arbeitsstation");
+    cy += 16;
+    ksnprintf(line, sizeof(line), "Eigenentwicklung in C/Assembler | Kompiliert am %s um %s", __DATE__, __TIME__);
+    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, COL_MUTED, 0, 1, 1, line);
+    cy += 18;
+    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, COL_TEXT, 0, 1, 1,
+                        "Limine-Boot | Higher-Half-Kernel | W^X/NX | SMP | Ring-3 ELF");
+    cy += 16;
+    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, COL_TEXT, 0, 1, 1,
+                        "C-Compiler & IDE | Shell | MariniWeb | Gemini AI | Task & Crash Manager");
+    cy += 16;
+    fb_draw_text_scaled((uint32_t)cx, (uint32_t)cy, COL_TEXT, 0, 1, 1,
+                        "FAT32/AHCI/NVMe/USB | TLS 1.2/1.3 | Python-Subset | GPL-3.0-or-later");
+    cy += 18;
+
     ksnprintf(line, sizeof(line), "SMP:%u/%u CPU | Disk:%s | USB3:%d | Net:%s | Snd:%s",
               smp_online_count(), smp_cpu_count(),
               ahci_is_ready() ? "AHCI" : "-",
@@ -1588,7 +1610,7 @@ static void draw_hw_contents(const GuiWindow *w, int32_t mx, int32_t my) {
     cy += 6;
 
     int cnt = pci_device_count();
-    int max_rows = (w->h - TITLEBAR_H - 132) / 18;
+    int max_rows = (w->h - TITLEBAR_H - 216) / 18;
     for (int i = 0; i < cnt && i < max_rows; i++) {
         const PciDevice *d = pci_get_device(i);
         ksnprintf(line, sizeof(line), "%02x:%02x.%u   %04x:%04x %-8s %s",
@@ -1637,7 +1659,10 @@ static const MbItem m_files_go[] = {
 };
 static const MbItem m_term_edit[] = { { "Kopieren", "Strg+C", C_COPY }, { "Einfügen", "Strg+V", C_PASTE }, { "-", 0, 0 }, { "Anzeige leeren", 0, C_TCLEAR }, { 0, 0, 0 } };
 static const MbItem m_mon[] = {
-    { "Markierten Prozess beenden", 0, C_TKILL }, { "Beendete entfernen", 0, C_TREAP }, { "-", 0, 0 },
+    { "Markierten Prozess normal beenden", 0, C_TKILL },
+    { "Markierten Prozess sofort beenden", 0, C_TFORCE },
+    { "Beendete entfernen", 0, C_TREAP },
+    { "Liste aktualisieren", 0, C_TREFRESH }, { "-", 0, 0 },
     { "Test: counter.elf", 0, C_TCOUNTER }, { "Test: hello.elf", 0, C_THELLO }, { 0, 0, 0 }
 };
 static const MbItem m_theme[] = {
@@ -1669,7 +1694,7 @@ static const MbMenu g_menus_gem[]   = { { "KI", m_gem }, { "Bearbeiten", m_gem_e
 static const MbMenu g_menus_crash[] = { { "Protokoll", m_crash }, { "Test", m_crash_test }, { 0, 0 } };
 
 static const MbItem m_sys[] = {
-    { "Einstellungen", 0, C_SETTINGS }, { "-", 0, 0 },
+    { "Einstellungen", 0, C_SETTINGS }, { "Über MariniOS", 0, C_ABOUT }, { "-", 0, 0 },
     { "Design Aurora", 0, C_THEME + 0 }, { "Design Neon", 0, C_THEME + 1 }, { "Design Obsidian", 0, C_THEME + 2 }, { "-", 0, 0 },
     { "Tastatur Deutsch", 0, C_KEYDE }, { "Tastatur Englisch", 0, C_KEYUS }, { "-", 0, 0 },
     { "Neu starten", 0, C_REBOOT }, { "Ausschalten", 0, C_POWEROFF }, { 0, 0, 0 }
@@ -2273,7 +2298,7 @@ static void handle_mouse_down(int32_t mx, int32_t my) {
                     if (uw->active) {
                         uint32_t pid = uw->owner_pid;
                         uwin_close(id - WIN_COUNT, pid);
-                        sched_kill(pid);
+                        sched_request_exit(pid);
                     }
                     return;
                 }
@@ -2543,7 +2568,7 @@ static void handle_key(char c) {
         if (c == 3) {
             term_append_str("^C\n", NULL);
             g_term_input_len = 0; g_term_input[0] = '\0';
-            sched_kill(fg); term_set_fg_pid(0);
+            sched_request_exit(fg); term_set_fg_pid(0);
             return;
         }
         if (c == 4) { term_in_push(4); return; }
@@ -3106,6 +3131,7 @@ static void menu_command(int win, int cmd) {
     if (cmd >= C_SPLACE && cmd < C_SPLACE + 5) { state_save_now(cmd - C_SPLACE); return; }
     switch (cmd) {
     case C_SETTINGS: focus_window(WIN_HW); return;
+    case C_ABOUT: focus_window(WIN_HW); show_toast("MariniOS: Projekt- und Kompilierungsinformationen"); return;
     case C_REBOOT: case C_POWEROFF:
         if (!(g_st_auto && g_st_live) && vfs_memory_changes() != g_st_files && g_st_ask_off != cmd) {
             g_st_ask_off = cmd;
@@ -3178,7 +3204,9 @@ static void menu_command(int win, int cmd) {
         return;
     }
     if (win == WIN_SYSMON) {
-        if (cmd == C_TKILL) (void)sched_kill(g_sel_pid);
+        if (cmd == C_TKILL) (void)sched_request_exit(g_sel_pid);
+        else if (cmd == C_TFORCE) (void)sched_force_kill(g_sel_pid);
+        else if (cmd == C_TREFRESH) sched_reap_dead();
         else if (cmd == C_TREAP) sched_reap_dead();
         else if (cmd == C_TCOUNTER) launch_elf_and_report("/bin/counter.elf", "counter.elf");
         else if (cmd == C_THELLO) launch_elf_and_report("/bin/hello.elf", "hello.elf");
@@ -3241,7 +3269,7 @@ void gui_run(const char *cpu_brand, const char *cpu_vendor) {
     usbvol_before_eject(state_before_eject);
     (void)diskguard_take_refused();
 
-    term_append_str("MariniOS v1.0 Prism Glass (FAT32 AHCI/NVMe, TLS 1.3, httpd, Python 3 & Audio Studio)\n", NULL);
+    term_append_str("MariniOS v1.2 Prism Glass (FAT32 AHCI/NVMe, TLS 1.3, httpd, Python 3 & Audio Studio)\n", NULL);
     term_append_str("Try: 'help', 'fetch', 'hwcheck', 'httpd start 8080', 'studio', 'sh /home/demo.sh', 'selftest'.\n", NULL);
 
     char ch;

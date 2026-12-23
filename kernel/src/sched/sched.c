@@ -22,6 +22,7 @@ static int g_sched_active = 0;
 static uint32_t g_next_pid = 1;
 static SchedExitHook g_exit_hooks[MAX_EXIT_HOOKS];
 static int g_exit_hook_count = 0;
+static uint64_t g_total_sched_ticks = 0;
 
 static uint32_t alloc_pid(void)
 {
@@ -52,7 +53,7 @@ static void notify_exit_hooks(uint32_t pid)
 
 static void cleanup_dead_slot(Task *t)
 {
-    if (!t || t->state != TASK_DEAD)
+    if (!t || (t->state != TASK_TERMINATED && t->state != TASK_DEAD))
         return;
     if (t->kstack_base) {
         kfree((void *)(uintptr_t)t->kstack_base);
@@ -104,6 +105,7 @@ void sched_init(void)
     g_tasks[0].ticks_run  = 0;
     g_tasks[0].mem_bytes  = 65536ULL; /* 64 KiB Limine boot stack */
     g_tasks[0].is_user    = 0;
+    g_tasks[0].protected  = 1;
     g_tasks[0].priority   = 2; /* Keep desktop responsive */
     g_tasks[0].dyn_prio   = 2;
     fpu_init_state(g_tasks[0].fx_state);
@@ -125,6 +127,7 @@ void sched_init(void)
     g_idle_task.rsp        = (uint64_t)(uintptr_t)iframe;
     g_idle_task.kstack_top = idle_top;
     g_idle_task.cr3        = vmm_get_kernel_pml4();
+    g_idle_task.protected  = 1;
     fpu_init_state(g_idle_task.fx_state);
 
     g_current_idx = 0;
@@ -159,8 +162,8 @@ int sched_spawn_kernel(const char *name, TaskEntry entry, void *arg)
 
     int slot = -1;
     for (int i = 1; i < MAX_TASKS; ++i) {
-        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD) {
-            if (g_tasks[i].state == TASK_DEAD)
+        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_TERMINATED) {
+            if (g_tasks[i].state == TASK_TERMINATED)
                 cleanup_dead_slot(&g_tasks[i]);
             slot = i;
             break;
@@ -203,6 +206,8 @@ int sched_spawn_kernel(const char *name, TaskEntry entry, void *arg)
     t->uid         = 0;
     t->gid         = 0;
     kstrncpy(t->name, name ? name : "kthread", sizeof(t->name));
+    t->state       = TASK_CREATED;
+    t->state       = TASK_CREATED;
     t->state       = TASK_READY;
     t->rsp         = (uint64_t)(uintptr_t)frame;
     t->kstack_base = (uint64_t)(uintptr_t)kstack;
@@ -210,6 +215,7 @@ int sched_spawn_kernel(const char *name, TaskEntry entry, void *arg)
     t->cr3         = vmm_get_kernel_pml4();
     t->mem_bytes   = KSTACK_SIZE;
     t->is_user     = 0;
+    t->protected   = 1;
     t->priority    = 1;
     t->dyn_prio    = 1;
     fpu_init_state(t->fx_state);
@@ -226,8 +232,8 @@ int sched_spawn_user_args(const char *name, uint64_t entry_rip, uint64_t user_rs
 
     int slot = -1;
     for (int i = 1; i < MAX_TASKS; ++i) {
-        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_DEAD) {
-            if (g_tasks[i].state == TASK_DEAD)
+        if (g_tasks[i].state == TASK_UNUSED || g_tasks[i].state == TASK_TERMINATED) {
+            if (g_tasks[i].state == TASK_TERMINATED)
                 cleanup_dead_slot(&g_tasks[i]);
             slot = i;
             break;
@@ -275,6 +281,7 @@ int sched_spawn_user_args(const char *name, uint64_t entry_rip, uint64_t user_rs
     t->heap_start  = 0x20000000ULL;
     t->heap_end    = 0x20000000ULL;
     t->is_user     = 1;
+    t->protected   = 0;
     t->priority    = 1;
     t->dyn_prio    = 1;
     fpu_init_state(t->fx_state);
@@ -296,9 +303,19 @@ uint64_t sched_schedule(InterruptFrame *frame)
 
     uint64_t now = timer_ticks();
 
+    ++g_total_sched_ticks;
+
+    for (int i = 0; i < MAX_TASKS; ++i) {
+        if (g_tasks[i].state == TASK_TERMINATING) {
+            g_tasks[i].state = TASK_TERMINATED;
+            if (g_on_idle || i != g_current_idx)
+                cleanup_dead_slot(&g_tasks[i]);
+        }
+    }
+
     /* Wake sleeping tasks */
     for (int i = 0; i < MAX_TASKS; ++i) {
-        if (g_tasks[i].state == TASK_SLEEPING && now >= g_tasks[i].wake_tick)
+        if (g_tasks[i].state == TASK_BLOCKED && now >= g_tasks[i].wake_tick)
             g_tasks[i].state = TASK_READY;
     }
 
@@ -358,6 +375,11 @@ uint64_t sched_schedule(InterruptFrame *frame)
         fpu_restore(next->fx_state);
     }
 
+    if (prev_task != next && prev_task != &g_idle_task &&
+        prev_task->state == TASK_TERMINATED) {
+        cleanup_dead_slot(prev_task);
+    }
+
     return next->rsp;
 }
 
@@ -378,7 +400,7 @@ void sched_sleep_ms(uint64_t ms)
     if (ticks_wait == 0) ticks_wait = 1;
     uint64_t flags = irq_save();
     g_tasks[g_current_idx].wake_tick = timer_ticks() + ticks_wait;
-    g_tasks[g_current_idx].state = TASK_SLEEPING;
+    g_tasks[g_current_idx].state = TASK_BLOCKED;
     irq_restore(flags);
     sched_yield();
 }
@@ -387,7 +409,7 @@ uint64_t sched_abort_current_from_irq(InterruptFrame *frame)
 {
     if (!g_sched_active || g_on_idle)
         return (uint64_t)(uintptr_t)frame;
-    g_tasks[g_current_idx].state = TASK_DEAD;
+    g_tasks[g_current_idx].state = TASK_TERMINATING;
     notify_exit_hooks(g_tasks[g_current_idx].pid);
     return sched_schedule(frame);
 }
@@ -396,7 +418,7 @@ void sched_mark_current_dead(void)
 {
     if (!g_sched_active || g_on_idle)
         return;
-    g_tasks[g_current_idx].state = TASK_DEAD;
+    g_tasks[g_current_idx].state = TASK_TERMINATING;
     notify_exit_hooks(g_tasks[g_current_idx].pid);
 }
 
@@ -410,24 +432,59 @@ void sched_exit(void)
     }
 }
 
-int sched_kill(uint32_t pid)
+int sched_request_exit(uint32_t pid)
 {
     if (pid == 0)
-        return -1; /* Protect desktop kernel thread */
+        return -1;
     uint64_t flags = irq_save();
     int found = -1;
     for (int i = 1; i < MAX_TASKS; ++i) {
-        if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].pid == pid) {
-            if (g_tasks[i].state != TASK_DEAD) {
-                g_tasks[i].state = TASK_DEAD;
-                notify_exit_hooks(pid);
-                found = 0;
-            }
+        Task *t = &g_tasks[i];
+        if (t->state == TASK_UNUSED || t->pid != pid)
+            continue;
+        if (t->protected)
             break;
-        }
+        if (t->state == TASK_TERMINATING || t->state == TASK_TERMINATED)
+            break;
+        t->state = TASK_TERMINATING;
+        notify_exit_hooks(pid);
+        found = 0;
+        break;
     }
     irq_restore(flags);
     return found;
+}
+
+int sched_force_kill(uint32_t pid)
+{
+    if (pid == 0)
+        return -1;
+    uint64_t flags = irq_save();
+    int found = -1;
+    for (int i = 1; i < MAX_TASKS; ++i) {
+        Task *t = &g_tasks[i];
+        if (t->state == TASK_UNUSED || t->pid != pid)
+            continue;
+        if (t->protected)
+            break;
+        notify_exit_hooks(pid);
+        if (!g_on_idle && i == g_current_idx) {
+            t->state = TASK_TERMINATING;
+            found = 0;
+        } else {
+            t->state = TASK_TERMINATED;
+            cleanup_dead_slot(t);
+            found = 0;
+        }
+        break;
+    }
+    irq_restore(flags);
+    return found;
+}
+
+int sched_kill(uint32_t pid)
+{
+    return sched_force_kill(pid);
 }
 
 void sched_reap_dead(void)
@@ -436,7 +493,7 @@ void sched_reap_dead(void)
     for (int i = 1; i < MAX_TASKS; ++i) {
         if (!g_on_idle && i == g_current_idx)
             continue;
-        if (g_tasks[i].state == TASK_DEAD) {
+        if (g_tasks[i].state == TASK_TERMINATED) {
             cleanup_dead_slot(&g_tasks[i]);
         }
     }
@@ -450,7 +507,8 @@ int sched_is_pid_alive(uint32_t pid)
     for (int i = 0; i < MAX_TASKS; ++i) {
         if (g_tasks[i].pid == pid &&
             g_tasks[i].state != TASK_UNUSED &&
-            g_tasks[i].state != TASK_DEAD) {
+            g_tasks[i].state != TASK_TERMINATED &&
+            g_tasks[i].state != TASK_TERMINATING) {
             alive = 1;
             break;
         }
@@ -526,8 +584,13 @@ int sched_snapshot(Task *out_tasks, int max_out)
     uint64_t flags = irq_save();
     int count = 0;
     for (int i = 0; i < MAX_TASKS && count < max_out; ++i) {
-        if (g_tasks[i].state != TASK_UNUSED)
-            out_tasks[count++] = g_tasks[i];
+        if (g_tasks[i].state != TASK_UNUSED &&
+            g_tasks[i].state != TASK_TERMINATED) {
+            out_tasks[count] = g_tasks[i];
+            out_tasks[count].cpu_percent =
+                g_total_sched_ticks ? (g_tasks[i].ticks_run * 100ULL) / g_total_sched_ticks : 0;
+            ++count;
+        }
     }
     irq_restore(flags);
     return count;

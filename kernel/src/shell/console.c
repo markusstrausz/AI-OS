@@ -51,7 +51,7 @@ static void console_key(unsigned char key)
         console_print("^C\n", NULL);
         g_input_len = 0;
         if (fg) {
-            sched_kill(fg);
+            sched_request_exit(fg);
             term_set_fg_pid(0);
         }
         g_foreground = 0;

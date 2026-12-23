@@ -1,4 +1,4 @@
-# AI-OS (x86-64 Self-Hosted Workstation – v1.1)
+# AI-OS (x86-64 Self-Hosted Workstation – v1.2)
 
 <p align="center">
   <img src="assets/marinios-logo.png" alt="MariniOS Logo" width="240">
@@ -48,6 +48,11 @@ Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NO
 - **Stabilität & Systemüberwachung (v1.1):**
   - **Task Manager:** Live-Balken für **Physischen RAM** (MiB + `%`), **Kernel-Heap** (KiB + `%`), **Pro-Prozess-Speicherverbrauch (`MEM(KiB)`)**, Zeilenauswahl, `[End Task]` (`kill <pid>`), `[Clear Dead]` (`reap`) und Schnellstart von ELF-Programmen.
   - **Crash Manager & Ring-3-Fault-Isolation:** Hardware-Exceptions im User-Mode (`#PF`, `#DE`, `#UD`, `#GP`) beenden nur den fehlerhaften Ring-3-Prozess statt den Kernel anzuhalten, protokollieren **PID**, **Vektor**, **RIP/RSP/CR2/Error-Code** und bieten `[Test #PF]`, `[Test #DE]`, `[Save Report]` (`/home/crash_report.txt` + SATA `sync`), `[Ask Gemini]` sowie Shell-Kommandos (`crashes`, `crashtest <pf|div0|ud>`).
+- **Browser, Sicherheit & Teststand (v1.2):**
+  - **MariniWeb:** eigener Ring-3-Browser mit HTML/CSS/Layout, QuickJS-DOM-Runtime, SVG, Bildern, Formularen, Tabs, Verlauf, Lesezeichen, Downloads, CORS-Ansätzen und Session-/Local-Storage.
+  - **Härtung:** ELF-Stackkollisionen werden abgewiesen, reservierte PMM-Seiten werden geschützt, Syscalls prüfen Größen und FD-Rechte, PIDs werden nicht aktiv wiederverwendet.
+  - **TLS:** Netzwerkzeit wird validiert, eine Plausibilitätsgrenze für die RTC verhindert ungültige Zertifikatsurteile, und lokale Zertifikatssperrlisten können Seriennummern blockieren.
+  - **Automatisierung:** Host-Unit-Tests, BIOS-/UEFI-QEMU-Smoke-Tests und ein GitHub-Actions-Workflow prüfen Build und Boot.
 
 ## Bauen, Testen & Gemini-Bridge nutzen
 Nach dem Klonen zuerst den festgelegten Limine-Bootloader auschecken:
@@ -77,7 +82,7 @@ werden (WHPX muss auf dem Host verfügbar sein):
 ```
 
 ### Konsolenstart
-Im Limine-Startmenü **MariniOS v1.0 (Konsole)** wählen. Die Shell ist über Bildschirm und PS/2- oder USB-Tastatur sowie gleichzeitig über COM1 mit **38400 Baud, 8N1** erreichbar. Limines Bootmenü unterstützt ebenfalls serielle Ein- und Ausgabe; bei UEFI hängt dessen Baudrate von der Firmware ab. Ohne Framebuffer ist die serielle Konsole nutzbar. Mit `keymap de` beziehungsweise `keymap us` lässt sich die lokale Tastaturbelegung einstellen; `help` zeigt die Befehle. Die Konsoleneingabe unterstützt ASCII; grafische Anwendungen sind in diesem Modus nicht verfügbar.
+Im Limine-Startmenü **MariniOS v1.2 (Konsole)** wählen. Die Shell ist über Bildschirm und PS/2- oder USB-Tastatur sowie gleichzeitig über COM1 mit **38400 Baud, 8N1** erreichbar. Limines Bootmenü unterstützt ebenfalls serielle Ein- und Ausgabe; bei UEFI hängt dessen Baudrate von der Firmware ab. Ohne Framebuffer ist die serielle Konsole nutzbar. Mit `keymap de` beziehungsweise `keymap us` lässt sich die lokale Tastaturbelegung einstellen; `help` zeigt die Befehle. Die Konsoleneingabe unterstützt ASCII; grafische Anwendungen sind in diesem Modus nicht verfügbar.
 
 Der Desktop-Zustand wird im Konsolenmodus weder automatisch geladen noch gespeichert. Änderungen unter `/home` sind ohne Sicherung flüchtig; für dauerhafte Dateien ein beschreibbares Laufwerk wie `/disk` oder `/usb` verwenden.
 

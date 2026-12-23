@@ -125,6 +125,8 @@ typedef struct Node {
     Image       *img;
     char        *value;             /* malloc'ed text of input/textarea */
     struct Node *picked;            /* select: chosen option */
+    uint32_t   *canvas_px;
+    uint32_t    canvas_w, canvas_h;
 } Node;
 
 typedef struct {

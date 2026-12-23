@@ -8,10 +8,14 @@
 
 typedef enum {
     TASK_UNUSED = 0,
+    TASK_CREATED,
     TASK_READY,
     TASK_RUNNING,
     TASK_SLEEPING,
-    TASK_DEAD
+    TASK_BLOCKED = TASK_SLEEPING,
+    TASK_TERMINATING,
+    TASK_TERMINATED,
+    TASK_DEAD = TASK_TERMINATED
 } TaskState;
 
 typedef void (*TaskEntry)(void *arg);
@@ -33,6 +37,8 @@ typedef struct {
     uint64_t  heap_start;
     uint64_t  heap_end;
     int       is_user;
+    int       protected;
+    uint64_t  cpu_percent;
     uint8_t   priority;    /* 0=low, 1=normal, 2=high, 3=realtime */
     uint8_t   dyn_prio;    /* effective priority after aging */
     uint8_t   wait_ticks;  /* ticks waiting in READY queue for aging */
@@ -51,6 +57,8 @@ void     sched_sleep_ms(uint64_t ms);
 void     sched_exit(void) __attribute__((noreturn));
 void     sched_mark_current_dead(void);
 int      sched_kill(uint32_t pid);
+int      sched_request_exit(uint32_t pid);
+int      sched_force_kill(uint32_t pid);
 void     sched_reap_dead(void);
 void     sched_set_mem(uint32_t pid, uint64_t mem_bytes);
 int      sched_set_priority(uint32_t pid, uint8_t priority);

@@ -235,7 +235,12 @@ static void page_free(Page *p)
     if (!p) return;
     for (Image *i = p->imgs; i; i = i->next) img_free(i);
     for (Image *i = p->svgs; i; i = i->next) img_free(i);
-    for (Node *n = p->doc.root; n; n = node_next(n, p->doc.root)) { free(n->value); n->value = 0; }
+    for (Node *n = p->doc.root; n; n = node_next(n, p->doc.root)) {
+        free(n->value);
+        n->value = 0;
+        free(n->canvas_px);
+        n->canvas_px = 0;
+    }
     js_close(p->js);
     if (p->sheet) font_drop(css_faces(p->sheet));
     free(p->pieces);
