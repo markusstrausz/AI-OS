@@ -41,6 +41,8 @@
   - `-device AC97,audiodev=snd0` mit `-audiodev sdl` kann auf Windows-Hosts ohne aktives Aufnahme-Endgerät WASAPI-Recording-Fehlermeldungen auslösen (Abhilfe: `-NoAudio` beim Start oder Deaktivieren von Recording-Voices).
 
 ## 4. Speicher, Sicherheit & Toolchain
+- **Boot und Interrupts:** Die Timer-Selbstprüfung wartet derzeit selbst auf Timer-Interrupts und kann bei einem ausgefallenen PIT hängen bleiben. Für Double Faults ist kein separater Interrupt-Stack eingerichtet.
+- **Speicherisolation:** Die Kernel-Abschnitte sind in ihrer normalen Abbildung geschützt; dieselben physischen Seiten sind über die schreibbare Direct Map erreichbar. Die PMM-Bitmap unterscheidet reservierte Seiten nicht von regulär belegten Seiten; fehlerhafte interne Freigaben können deshalb reservierten Speicher freigeben.
 - **Kein Multi-User- / Rechtemodell:** Alle Prozesse laufen ohne Benutzer-/Dateirechte-Isolation (`root`), es existiert kein Swap/Demand-Paging bei erschöpftem RAM.
 - **Eingebauter C-Compiler (`cc.c`):** Unterstützt ein produktives C-Subset inkl. GUI-Builtins, aber keinen vollständigen C11-Präprozessor/Standardbibliothek und kein Linken mehrerer Übersetzungseinheiten.
 - **HTTP-Server:** `httpd` dient nur für lokale Test-/Demo-Zwecke ohne Authentifizierung.

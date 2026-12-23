@@ -38,6 +38,11 @@ static int heap_expand(size_t min_bytes)
     if (pages < 4)
         pages = 4;
 
+    if (pages > (UINT64_MAX - g_heap_end) / PAGE_SIZE) {
+        serial_printf("[HEAP] Heap address space exhausted\n");
+        return -1;
+    }
+
     uint64_t region_start = g_heap_end;
     uint64_t pml4 = vmm_get_kernel_pml4();
 
@@ -122,6 +127,10 @@ void *kmalloc(size_t size)
 {
     if (size == 0)
         return 0;
+    if (size > SIZE_MAX - 15u - sizeof(HeapBlock) - (PAGE_SIZE - 1u)) {
+        serial_printf("[HEAP] Allocation too large: %llu bytes\n", (unsigned long long)size);
+        return 0;
+    }
 
     uint64_t flags = spinlock_acquire(&g_heap_lock);
     size_t wanted = align16(size);
@@ -147,7 +156,7 @@ void *kmalloc(size_t size)
             cur = cur->next;
         }
         if (best) {
-            if (best->size >= wanted + sizeof(HeapBlock) + 16) {
+            if (best->size - wanted >= sizeof(HeapBlock) + 16) {
                 HeapBlock *split = (HeapBlock *)((uint8_t *)(best + 1) + wanted);
                 split->magic   = HEAP_MAGIC;
                 split->is_free = 1;
@@ -196,6 +205,10 @@ void *krealloc(void *ptr, size_t new_size)
         kfree(ptr);
         return 0;
     }
+    if (new_size > SIZE_MAX - 15u - sizeof(HeapBlock) - (PAGE_SIZE - 1u)) {
+        serial_printf("[HEAP] Reallocation too large: %llu bytes\n", (unsigned long long)new_size);
+        return 0;
+    }
 
     uint64_t addr = (uint64_t)(uintptr_t)ptr;
     if (addr < KERNEL_HEAP_START + sizeof(HeapBlock) || addr >= g_heap_end || (addr & 15ULL) != 0) {
@@ -214,7 +227,7 @@ void *krealloc(void *ptr, size_t new_size)
     size_t old_size = blk->size;
     size_t wanted = align16(new_size);
     if (old_size >= wanted) {
-        if (old_size >= wanted + sizeof(HeapBlock) + 16) {
+        if (old_size - wanted >= sizeof(HeapBlock) + 16) {
             HeapBlock *split = (HeapBlock *)((uint8_t *)(blk + 1) + wanted);
             split->magic   = HEAP_MAGIC;
             split->is_free = 1;

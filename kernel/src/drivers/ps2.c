@@ -1,5 +1,6 @@
 #include "ps2.h"
 #include "io.h"
+#include "mouse_queue.h"
 #include "serial.h"
 #include "timer.h"
 #include "../cpu/idt.h"
@@ -37,12 +38,27 @@ static int32_t g_max_y = 799;
 static volatile int32_t g_mouse_x = 640;
 static volatile int32_t g_mouse_y = 400;
 static volatile uint8_t g_mouse_buttons = 0;
+static MouseQueue g_mouse_queue;
+static Spinlock g_mouse_lock = {0};
 static volatile uint64_t g_mouse_irqs = 0;
 static volatile int g_mouse_dirty = 0;
 static volatile int32_t g_mouse_wheel = 0;
 static int g_mouse_has_wheel = 0;
 static uint8_t g_mouse_packet[4];
 static uint8_t g_mouse_cycle = 0;
+
+static void mouse_record(int32_t x, int32_t y, uint8_t buttons)
+{
+    buttons &= 0x07u;
+    int transition = buttons != g_mouse_buttons;
+    if (x != g_mouse_x || y != g_mouse_y || transition) {
+        mouse_queue_push(&g_mouse_queue, x, y, buttons, transition);
+        g_mouse_x = x;
+        g_mouse_y = y;
+        g_mouse_buttons = buttons;
+        g_mouse_dirty = 1;
+    }
+}
 
 static const char scancode_normal[128] = {
     0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
@@ -326,6 +342,7 @@ static void ps2_mouse_irq(const InterruptFrame *frame)
     if (adx > 4) dx = (dx * 3) / 2;
     if (ady > 4) dy = (dy * 3) / 2;
 
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
     int32_t nx = g_mouse_x + dx;
     int32_t ny = g_mouse_y - dy;
     if (nx < 0) nx = 0;
@@ -333,19 +350,20 @@ static void ps2_mouse_irq(const InterruptFrame *frame)
     if (nx > g_max_x) nx = g_max_x;
     if (ny > g_max_y) ny = g_max_y;
 
-    g_mouse_x = nx;
-    g_mouse_y = ny;
-    g_mouse_buttons = (uint8_t)(flags & 0x07u);
-    g_mouse_dirty = 1;
+    mouse_record(nx, ny, flags);
+    spinlock_release(&g_mouse_lock, f);
 }
 
 void ps2_set_bounds(int32_t screen_width, int32_t screen_height)
 {
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
     g_max_x = (screen_width > 0) ? (screen_width - 1) : 1279;
     g_max_y = (screen_height > 0) ? (screen_height - 1) : 799;
-    if (g_mouse_x > g_max_x) g_mouse_x = g_max_x;
-    if (g_mouse_y > g_max_y) g_mouse_y = g_max_y;
+    int32_t x = g_mouse_x > g_max_x ? g_max_x : g_mouse_x;
+    int32_t y = g_mouse_y > g_max_y ? g_max_y : g_mouse_y;
+    mouse_record(x, y, g_mouse_buttons);
     g_mouse_dirty = 1;
+    spinlock_release(&g_mouse_lock, f);
 }
 
 void ps2_init(int32_t screen_width, int32_t screen_height)
@@ -451,9 +469,32 @@ uint64_t ps2_key_irqs(void)
 
 void ps2_mouse_get_state(int32_t *x_out, int32_t *y_out, uint8_t *buttons_out)
 {
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
     if (x_out)       *x_out = g_mouse_x;
     if (y_out)       *y_out = g_mouse_y;
     if (buttons_out) *buttons_out = g_mouse_buttons;
+    spinlock_release(&g_mouse_lock, f);
+}
+
+int ps2_mouse_next_event(int32_t *x_out, int32_t *y_out, uint8_t *buttons_out)
+{
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
+    MouseEvent event;
+    int pending = mouse_queue_pop(&g_mouse_queue, &event);
+    if (x_out) *x_out = pending ? event.x : g_mouse_x;
+    if (y_out) *y_out = pending ? event.y : g_mouse_y;
+    if (buttons_out) *buttons_out = pending ? event.buttons : g_mouse_buttons;
+    spinlock_release(&g_mouse_lock, f);
+    return pending;
+}
+
+int ps2_mouse_take_overflow(void)
+{
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
+    int overflow = g_mouse_queue.overflow;
+    g_mouse_queue.overflow = 0;
+    spinlock_release(&g_mouse_lock, f);
+    return overflow;
 }
 
 int ps2_mouse_consume_dirty(void)
@@ -500,6 +541,7 @@ void ps2_inject_mouse(int32_t dx, int32_t dy, uint8_t buttons)
     if (adx > 4) dx = (dx * 3) / 2;
     if (ady > 4) dy = (dy * 3) / 2;
 
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
     int32_t nx = g_mouse_x + dx;
     int32_t ny = g_mouse_y + dy;
     if (nx < 0) nx = 0;
@@ -507,12 +549,8 @@ void ps2_inject_mouse(int32_t dx, int32_t dy, uint8_t buttons)
     if (nx > g_max_x) nx = g_max_x;
     if (ny > g_max_y) ny = g_max_y;
 
-    if (nx != g_mouse_x || ny != g_mouse_y || buttons != g_mouse_buttons) {
-        g_mouse_x = nx;
-        g_mouse_y = ny;
-        g_mouse_buttons = (uint8_t)(buttons & 0x07u);
-        g_mouse_dirty = 1;
-    }
+    mouse_record(nx, ny, buttons);
+    spinlock_release(&g_mouse_lock, f);
 }
 
 void ps2_inject_mouse_abs(int32_t abs_x, int32_t abs_y, int32_t max_x, int32_t max_y, uint8_t buttons)
@@ -524,6 +562,7 @@ void ps2_inject_mouse_abs(int32_t abs_x, int32_t abs_y, int32_t max_x, int32_t m
     if (abs_y < 0) abs_y = 0;
     if (abs_y > max_y) abs_y = max_y;
 
+    uint64_t f = spinlock_acquire(&g_mouse_lock);
     int32_t nx = (int32_t)(((int64_t)abs_x * (int64_t)g_max_x + (max_x / 2)) / (int64_t)max_x);
     int32_t ny = (int32_t)(((int64_t)abs_y * (int64_t)g_max_y + (max_y / 2)) / (int64_t)max_y);
     if (nx < 0) nx = 0;
@@ -531,11 +570,6 @@ void ps2_inject_mouse_abs(int32_t abs_x, int32_t abs_y, int32_t max_x, int32_t m
     if (nx > g_max_x) nx = g_max_x;
     if (ny > g_max_y) ny = g_max_y;
 
-    uint8_t nb = (uint8_t)(buttons & 0x07u);
-    if (nx != g_mouse_x || ny != g_mouse_y || nb != g_mouse_buttons) {
-        g_mouse_x = nx;
-        g_mouse_y = ny;
-        g_mouse_buttons = nb;
-        g_mouse_dirty = 1;
-    }
+    mouse_record(nx, ny, buttons);
+    spinlock_release(&g_mouse_lock, f);
 }

@@ -66,6 +66,7 @@ static void ap_entry(struct limine_mp_info *info)
 {
     uint32_t idx = (uint32_t)info->extra_argument;
 
+    vmm_enable_nx_on_ap();
     vmm_switch_pml4(vmm_get_kernel_pml4());
     gdt_init_ap(idx);
     idt_load_ap();

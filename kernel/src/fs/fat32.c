@@ -1434,7 +1434,7 @@ static void fsinfo_unknown(void)
     (void)write_sec(g_vol.part_lba + g_vol.fs_info_sector, sec);
 }
 
-static int write_file_locked(const char *rel_path, const void *data, size_t size)
+static int write_file_locked(const char *rel_path, const void *data, size_t size, int exclusive)
 {
     uint32_t parent_clus = 0;
     char leaf[FAT32_MAX_NAME];
@@ -1444,7 +1444,7 @@ static int write_file_locked(const char *rel_path, const void *data, size_t size
 
     FoundDirEnt existing;
     int exists = (find_in_dir(parent_clus, leaf, 0, 0, 0, &existing) == 0);
-    if (exists && (existing.raw.attr & ATTR_DIR)) {
+    if (exists && (exclusive || (existing.raw.attr & ATTR_DIR))) {
         return -1;
     }
 
@@ -1512,18 +1512,28 @@ static int write_file_locked(const char *rel_path, const void *data, size_t size
     return rc;
 }
 
-int fat32v_write_file(int vol, const char *rel_path, const void *data, size_t size)
+static int fat32v_write_common(int vol, const char *rel_path, const void *data, size_t size, int exclusive)
 {
     uint64_t f = lock_vol(vol);
     int rc = -1;
     if (may_write()) {
         fsinfo_unknown();
-        rc = write_file_locked(rel_path, data, size);
+        rc = write_file_locked(rel_path, data, size, exclusive);
         if (cache_flush() != 0) rc = -1;
     }
     g_change++;
     spinlock_release(&g_fat_lock, f);
     return rc;
+}
+
+int fat32v_write_file(int vol, const char *rel_path, const void *data, size_t size)
+{
+    return fat32v_write_common(vol, rel_path, data, size, 0);
+}
+
+int fat32v_create_file(int vol, const char *rel_path, const void *data, size_t size)
+{
+    return fat32v_write_common(vol, rel_path, data, size, 1);
 }
 
 static int mkdir_locked(const char *rel_path)

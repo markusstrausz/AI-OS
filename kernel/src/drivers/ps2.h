@@ -47,6 +47,8 @@ uint64_t ps2_key_irqs(void);
 void ps2_inject_key(char ch);
 
 void ps2_mouse_get_state(int32_t *x_out, int32_t *y_out, uint8_t *buttons_out);
+int  ps2_mouse_next_event(int32_t *x_out, int32_t *y_out, uint8_t *buttons_out);
+int  ps2_mouse_take_overflow(void);
 int  ps2_mouse_consume_dirty(void);
 int32_t ps2_mouse_consume_wheel(void);
 uint64_t ps2_mouse_irqs(void);

@@ -39,6 +39,7 @@ VfsNode *vfs_resolve(const char *path);
 VfsNode *vfs_mkdir(const char *path);
 VfsNode *vfs_create_file(const char *path, const void *data, size_t size);
 int      vfs_write_file(const char *path, const void *data, size_t size);
+int      vfs_write_new_file(const char *path, const void *data, size_t size);
 int      vfs_read_file(const char *path, const void **data_out, size_t *size_out);
 int      vfs_stat(const char *path, VfsType *type_out, size_t *size_out);
 int      vfs_list(const char *dir_path, VfsNode **out_nodes, int max_out);

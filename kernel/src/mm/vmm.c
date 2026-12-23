@@ -386,6 +386,16 @@ int vmm_nx_enabled(void)
     return g_nx_enabled;
 }
 
+void vmm_enable_nx_on_ap(void)
+{
+    if (!g_nx_enabled)
+        return;
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    lo |= (1u << 11);
+    __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(0xC0000080u));
+}
+
 void vmm_init(const struct limine_memmap_response *memmap,
               uint64_t hhdm_offset,
               uint64_t kernel_phys_base,

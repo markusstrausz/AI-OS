@@ -201,13 +201,15 @@ VfsNode *vfs_mkdir(const char *path)
     return dir;
 }
 
-VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
+static VfsNode *create_file(const char *path, const void *data, size_t size, int exclusive)
 {
     g_vfs_changes++;
     const char *disk_rel;
     int vol = vol_path(path, &disk_rel);
     if (vol >= 0) {
-        if (fat32v_write_file(vol, disk_rel, data, size) == 0) {
+        int rc = exclusive ? fat32v_create_file(vol, disk_rel, data, size)
+                           : fat32v_write_file(vol, disk_rel, data, size);
+        if (rc == 0) {
             g_disk_file_node.type = VFS_FILE;
             g_disk_file_node.size = size;
             return &g_disk_file_node;
@@ -217,7 +219,7 @@ VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
     uint64_t f = spinlock_acquire(&g_vfs_lock);
     VfsNode *existing = vfs_resolve(path);
     if (existing) {
-        if (existing->type != VFS_FILE || size == (size_t)-1) {
+        if (exclusive || existing->type != VFS_FILE || size == (size_t)-1) {
             spinlock_release(&g_vfs_lock, f);
             return 0;
         }
@@ -249,17 +251,35 @@ VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
         return 0;
     }
     if (size > 0 && data) {
-        file->data = (uint8_t *)kmalloc(size + 1);
-        if (file->data) {
-            kmemcpy(file->data, data, size);
-            file->data[size] = '\0';
-            file->size = size;
-            file->capacity = size + 1;
+        if (size == (size_t)-1) {
+            kfree(file);
+            spinlock_release(&g_vfs_lock, f);
+            return 0;
         }
+        file->data = (uint8_t *)kmalloc(size + 1);
+        if (!file->data) {
+            kfree(file);
+            spinlock_release(&g_vfs_lock, f);
+            return 0;
+        }
+        kmemcpy(file->data, data, size);
+        file->data[size] = '\0';
+        file->size = size;
+        file->capacity = size + 1;
     }
     parent->children[parent->child_count++] = file;
     spinlock_release(&g_vfs_lock, f);
     return file;
+}
+
+VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
+{
+    return create_file(path, data, size, 0);
+}
+
+int vfs_write_new_file(const char *path, const void *data, size_t size)
+{
+    return create_file(path, data, size, 1) ? 0 : -1;
 }
 
 int vfs_write_file(const char *path, const void *data, size_t size)
@@ -404,6 +424,10 @@ int vfs_list_copy(const char *dir_path, VfsItem *out, int max_out)
         if (!items) return -1;
         int n = fat32v_list(vol, disk_rel, items, max_out);
         for (int i = 0; i < n; ++i) {
+            if (kstrlen(items[i].name) >= sizeof(out[i].name)) {
+                kfree(items);
+                return -1;
+            }
             kstrncpy(out[i].name, items[i].name, sizeof(out[i].name));
             out[i].type = items[i].is_dir ? VFS_DIR : VFS_FILE;
             out[i].size = items[i].size;

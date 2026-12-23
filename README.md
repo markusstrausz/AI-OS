@@ -39,6 +39,7 @@ Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NO
   - **Symbole auf dem Desktop:** verschieben, umbenennen, entfernen; neue für Programme, Dateien, Ordner und Webadressen (Menü Desktop, Rechtsklick oder aus dem Explorer ziehen).
   - **AI-OS C-IDE:** Syntax-Highlighting, Zeilennummern, Übersetzen, Starten und KI-Fragen im Menü Programm. Cursor und Auswahl mit der Maus, Doppelklick markiert ein Wort, Rückgängig/Wiederholen (`Strg+Z`/`Strg+Y`), Dateien bis 256 KB, Dateiname im Feld änderbar (z. B. `/usb/test.c`). Bei einem Fehler springt der Cursor in die Zeile.
   - **Zwischenablage für das ganze System:** `Strg+C/X/V` und Rechtsklick-Menü in allen Fenstern mit Text, im Terminal (mit der Maus markieren), im Datei-Explorer (ganze Dateien) und im Browser; bis 1 MB.
+  - **Datei-Explorer:** Dateien mit `Strg+C`/`Strg+V` oder durch Ziehen auf einen Ordner kopieren; bestehende Dateien bleiben erhalten. Ordner über **Datei > Neuer Ordner** erstellen. **Löschen** entfernt nach Bestätigung auch den Inhalt eines Ordners endgültig; Laufwerkswurzeln sind geschützt. Ziehen auf den Desktop erstellt weiterhin nur ein Symbol.
   - **USB-Sticks (FAT32):** werden beim Anstecken erkannt und liegen unter `/usb`, `/usb2`, `/usb3`. Im Datei-Explorer oder mit `usb eject` auswerfen.
   - **Texteditor:** Dateien im VFS und persistent auf AHCI-SATA bearbeiten/speichern.
   - **Webbrowser MariniWeb:** eigene Engine als Ring-3-Programm mit HTTPS (TLS 1.3), HTML, CSS, Bildern (auch WebP und SVG), Webfonts, JavaScript (QuickJS), Formularen, Tabs, Suche, Zoom, Downloads und Lesezeichen.
@@ -48,6 +49,11 @@ Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NO
   - **Crash Manager & Ring-3-Fault-Isolation:** Hardware-Exceptions im User-Mode (`#PF`, `#DE`, `#UD`, `#GP`) beenden nur den fehlerhaften Ring-3-Prozess statt den Kernel anzuhalten, protokollieren **PID**, **Vektor**, **RIP/RSP/CR2/Error-Code** und bieten `[Test #PF]`, `[Test #DE]`, `[Save Report]` (`/home/crash_report.txt` + SATA `sync`), `[Ask Gemini]` sowie Shell-Kommandos (`crashes`, `crashtest <pf|div0|ud>`).
 
 ## Bauen, Testen & Gemini-Bridge nutzen
+Nach dem Klonen zuerst den festgelegten Limine-Bootloader auschecken:
+```powershell
+git submodule update --init
+```
+
 ```powershell
 # 1. Optional auf dem Host: Gemini HTTP->HTTPS Bridge starten
 $env:GEMINI_API_KEY = "AIza..."
@@ -58,6 +64,15 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run
 
 # Oder über emulierten USB-Storage in 64-Bit-UEFI (OVMF):
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run -Uefi
+```
+
+Für flüssigere Bedienung unter Windows kann die bereits gebaute ISO mit
+Windows-Hypervisor-Beschleunigung und einem absoluten USB-Zeiger gestartet
+werden (WHPX muss auf dem Host verfügbar sein):
+```powershell
+& C:\msys64\ucrt64\bin\qemu-system-x86_64.exe -accel whpx -M q35 -m 512M -smp 2 `
+  -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 `
+  -netdev user,id=net0 -device e1000,netdev=net0 -cdrom .\build\ai-os.iso -boot d
 ```
 
 ### Zustand des Systems behalten

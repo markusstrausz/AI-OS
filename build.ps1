@@ -92,16 +92,16 @@ foreach ($appName in @("py", "snake", "tetris", "pong", "breakout", "player", "w
 # Web browser: several sources plus embedded fonts
 Write-Host "[AI-OS] Building web browser..."
 $WebDir = Join-Path $Root "user\web"
+$TpDir = Join-Path $WebDir "third_party"
+$BrotliDir = Join-Path $TpDir "brotli"
 $WebObjs = @($LibcObj)
 foreach ($src in (Get-ChildItem $WebDir -Filter "*.c")) {
     $uObj = Join-Path $UserBuildDir "web_$($src.BaseName).o"
-    & $Clang @UserSseFlags "-I" $WebDir "-I" (Join-Path $WebDir "compat") -c $src.FullName -o $uObj
+    & $Clang @UserSseFlags "-I" $WebDir "-I" (Join-Path $WebDir "compat") "-I" (Join-Path $BrotliDir "include") -c $src.FullName -o $uObj
     if ($LASTEXITCODE -ne 0) { throw "Browser compile failed: $($src.FullName)" }
     $WebObjs += $uObj
 }
 # Bundled libraries of the browser: QuickJS, Brotli decoder, math functions of musl
-$TpDir = Join-Path $WebDir "third_party"
-$BrotliDir = Join-Path $TpDir "brotli"
 $TpFlags = @($UserSseFlags | Where-Object { $_ -notmatch "^-W|^-std=" }) + @("-std=gnu11", "-w", "-I", (Join-Path $WebDir "compat"),
     "-I", $BrotliDir, "-I", (Join-Path $BrotliDir "include"))
 foreach ($src in (Get-ChildItem $TpDir -Recurse -Filter "*.c")) {
@@ -244,7 +244,7 @@ Copy-Item (Join-Path $Root "limine\limine-bios-cd.bin") (Join-Path $IsoRoot "boo
 Copy-Item (Join-Path $Root "limine\limine-uefi-cd.bin") (Join-Path $IsoRoot "boot\limine\limine-uefi-cd.bin") -Force
 Copy-Item (Join-Path $Root "limine\BOOTX64.EFI") (Join-Path $IsoRoot "EFI\BOOT\BOOTX64.EFI") -Force
 
-if (Test-Path $IsoPath) { Remove-Item -Force $IsoPath }
+if (Test-Path $IsoPath) { Remove-Item -Force $IsoPath -ErrorAction Stop }
 
 Push-Location $BuildDir
 try {

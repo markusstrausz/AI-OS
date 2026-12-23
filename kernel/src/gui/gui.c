@@ -22,6 +22,7 @@
 #include "drivers/xhci.h"
 #include "fs/tar.h"
 #include "fs/diskguard.h"
+#include "fs/fileops.h"
 #include "fs/usbvol.h"
 #include "fs/fat32.h"
 #include "fs/vfs.h"
@@ -168,8 +169,9 @@ static char g_files_cwd[PATH_CAP] = "/";
 static int  g_files_scroll = 0;
 static int  g_files_sel = -1;
 static char g_files_status[160] = "Klick wählt aus, zweiter Klick öffnet";
-static int  g_files_edit_mode = 0; /* 0=none, 1=mkdir, 2=rename */
+static int  g_files_edit_mode = 0; /* 0=none, 1=mkdir, 2=rename, 3=confirm delete */
 static char g_files_input[96] = "";
+static char g_files_delete_path[PATH_CAP] = "";
 /* Listing kept in memory: a stick must not be read again for every picture */
 static VfsItem  g_fitems[VFS_LIST_MAX];
 static int      g_fcount = 0;
@@ -1217,6 +1219,10 @@ static void files_join_path(const char *dir, const char *name, char *out, size_t
     else ksnprintf(out, cap, "%s/%s", dir, name);
 }
 
+static int files_path_fits(const char *dir, const char *name) {
+    return kstrlen(dir) + kstrlen(name) + (kstrcmp(dir, "/") == 0 ? 0u : 1u) < PATH_CAP;
+}
+
 static void files_go(const char *dir) {
     if (dir != g_files_cwd) kstrncpy(g_files_cwd, dir, sizeof(g_files_cwd));
     g_files_scroll = 0; g_files_sel = -1; g_files_edit_mode = 0;
@@ -1258,49 +1264,68 @@ static void files_copy(void) {
         return;
     }
     char full[PATH_CAP];
+    if (!files_path_fits(g_files_cwd, it->name)) {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Pfad ist zu lang");
+        return;
+    }
     files_join_path(g_files_cwd, it->name, full, sizeof(full));
-    (void)clip_set(full, kstrlen(full));
-    ksnprintf(g_files_status, sizeof(g_files_status), "Kopiert: %s", full);
+    if (clip_set(full, kstrlen(full)) < 0)
+        ksnprintf(g_files_status, sizeof(g_files_status), "Zwischenablage konnte nicht gespeichert werden");
+    else
+        ksnprintf(g_files_status, sizeof(g_files_status), "Kopiert: %s", full);
+}
+
+static void files_copy_to(const char *src, const char *dir) {
+    char dst[PATH_CAP];
+    FileOpsResult rc = fileops_copy_file(src, dir, dst, sizeof(dst));
+    if (rc == FILEOPS_OK)
+        ksnprintf(g_files_status, sizeof(g_files_status), "Eingefügt: %s", dst);
+    else if (rc == FILEOPS_PATH_TOO_LONG)
+        ksnprintf(g_files_status, sizeof(g_files_status), "Pfad oder Dateiname ist zu lang");
+    else if (rc == FILEOPS_NO_NAME)
+        ksnprintf(g_files_status, sizeof(g_files_status), "Kein freier Name für die Kopie");
+    else if (rc == FILEOPS_READ_ERROR)
+        ksnprintf(g_files_status, sizeof(g_files_status), "Datei konnte nicht gelesen werden");
+    else if (rc == FILEOPS_WRITE_ERROR)
+        ksnprintf(g_files_status, sizeof(g_files_status), "Schreiben fehlgeschlagen; Ziel bitte prüfen");
+    else
+        ksnprintf(g_files_status, sizeof(g_files_status), "Nur Dateien können kopiert werden");
 }
 
 static void files_paste(void) {
-    char src[PATH_CAP], dst[PATH_CAP];
-    VfsType tp = VFS_DIR;
+    char src[PATH_CAP];
     int n = clip_get(src, sizeof(src));
-    if (n <= 0 || src[0] != '/' || clip_len() >= sizeof(src) || vfs_stat(src, &tp, 0) != 0 || tp != VFS_FILE) {
+    if (n <= 0 || src[0] != '/' || clip_len() >= sizeof(src)) {
         ksnprintf(g_files_status, sizeof(g_files_status), "In der Zwischenablage ist keine Datei");
         return;
     }
-    const char *bn = src;
-    for (const char *p = src; *p; ++p) if (*p == '/') bn = p + 1;
-    files_join_path(g_files_cwd, bn, dst, sizeof(dst));
-    for (int i = 1; i < 100 && vfs_stat(dst, 0, 0) == 0; ++i) { /* never overwrite */
-        char alt[PATH_CAP];
-        if (i == 1) ksnprintf(alt, sizeof(alt), "cp_%s", bn);
-        else        ksnprintf(alt, sizeof(alt), "cp%d_%s", i, bn);
-        files_join_path(g_files_cwd, alt, dst, sizeof(dst));
-    }
-    const void *data = 0;
-    size_t sz = 0;
-    if (vfs_read_file(src, &data, &sz) != 0)
-        ksnprintf(g_files_status, sizeof(g_files_status), "Lesen fehlgeschlagen: %s", src);
-    else if (vfs_write_file(dst, data, sz) != 0)
-        ksnprintf(g_files_status, sizeof(g_files_status), "Schreiben fehlgeschlagen (voll oder schreibgeschützt?): %s", dst);
-    else
-        ksnprintf(g_files_status, sizeof(g_files_status), "Eingefügt: %s", dst);
+    files_copy_to(src, g_files_cwd);
 }
 
 static void files_delete(void) {
     VfsItem *it = files_selected();
     if (!it) return;
-    char target[PATH_CAP];
-    files_join_path(g_files_cwd, it->name, target, sizeof(target));
-    if (vfs_delete(target) == 0) {
-        ksnprintf(g_files_status, sizeof(g_files_status), "Gelöscht: %s", target);
-        g_files_sel = -1;
-    } else {
-        ksnprintf(g_files_status, sizeof(g_files_status), "Löschen fehlgeschlagen");
+    if (!files_path_fits(g_files_cwd, it->name)) {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Pfad ist zu lang");
+        return;
     }
+    files_join_path(g_files_cwd, it->name, g_files_delete_path, sizeof(g_files_delete_path));
+    g_files_edit_mode = 3;
+    ksnprintf(g_files_status, sizeof(g_files_status), "Endgültig löschen? Ordner samt Inhalt!");
+}
+
+static void files_confirm_delete(void) {
+    FileOpsResult rc = fileops_delete_tree(g_files_delete_path);
+    g_files_edit_mode = 0;
+    if (rc == FILEOPS_OK) {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Gelöscht: %s", g_files_delete_path);
+        g_files_sel = -1;
+    } else if (rc == FILEOPS_PROTECTED) {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Laufwerkswurzel kann nicht gelöscht werden");
+    } else {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Löschen fehlgeschlagen; Inhalt ggf. teilweise gelöscht");
+    }
+    g_files_delete_path[0] = '\0';
 }
 
 static void files_eject(int i) {
@@ -1325,6 +1350,12 @@ static void files_commit_edit(void) {
     size_t l = kstrlen(g_files_input);
     while (l > 0 && g_files_input[l - 1] == ' ') g_files_input[--l] = '\0';
     if (g_files_edit_mode == 0 || g_files_input[0] == '\0') {
+        g_files_edit_mode = 0;
+        return;
+    }
+    if (kstrcmp(g_files_input, ".") == 0 || kstrcmp(g_files_input, "..") == 0 ||
+        !files_path_fits(g_files_cwd, g_files_input)) {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Ungültiger Name oder Pfad zu lang");
         g_files_edit_mode = 0;
         return;
     }
@@ -1434,7 +1465,16 @@ static void draw_files_contents(const GuiWindow *w, int32_t mx, int32_t my) {
     draw_button(cx + cw - 52, cy, 52, 22, "Hoch", point_in_rect(mx, my, cx + cw - 52, cy, 52, 22) ? COL_BTN_HOVER : COL_BTN_BG, th_accent(), COL_TEXT);
     cy += 30;
 
-    if (g_files_edit_mode != 0) { /* asks for a name */
+    if (g_files_edit_mode == 3) {
+        char question[PATH_CAP + 16];
+        ksnprintf(question, sizeof(question), "Löschen: %s?", g_files_delete_path);
+        fb_set_clip(cx, cy, cw - 112, 22);
+        fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + 7), COL_WARN, 0, 1, 1, question);
+        fb_set_clip(w->x + 2, w->y + TITLEBAR_H + 1, w->w - 4, w->h - TITLEBAR_H - 3);
+        draw_button(cx + cw - 106, cy, 48, 22, "Ja", point_in_rect(mx, my, cx + cw - 106, cy, 48, 22) ? COL_RED : 0x7F1D1D, COL_RED, COL_TEXT);
+        draw_button(cx + cw - 54, cy, 54, 22, "Nein", point_in_rect(mx, my, cx + cw - 54, cy, 54, 22) ? COL_BTN_HOVER : COL_BTN_BG, th_accent(), COL_TEXT);
+        cy += 28;
+    } else if (g_files_edit_mode != 0) { /* asks for a name */
         const char *mlbl = (g_files_edit_mode == 1) ? "Ordner:" : "Name:";
         fb_draw_text_scaled((uint32_t)cx, (uint32_t)(cy + 7), COL_WARN, 0, 1, 1, mlbl);
         fb_fill_round_rect(cx + 66, cy, cw - 178, 22, 4, 0x09101E);
@@ -1904,8 +1944,21 @@ static void files_up(void) {
     files_go(up[0] ? up : "/");
 }
 
-static int g_fdrag = -1;                 /* file being pulled to the desktop */
+static int g_fdrag = -1;
 static int32_t g_fdrag_x, g_fdrag_y;
+static int g_fdrag_open;
+static char g_fdrag_path[PATH_CAP];
+
+static int files_row_at(const GuiWindow *w, int32_t mx, int32_t my) {
+    int32_t cx = w->x + 12;
+    int32_t cy = w->y + TITLEBAR_H + 8;
+    int32_t cw = w->w - 24;
+    cy += 30 + (g_files_edit_mode ? 28 : 0);
+    int max_rows = (w->h - (cy - w->y) - 34) / 24;
+    for (int r = 0; r < max_rows && g_files_scroll + r < g_fcount; ++r)
+        if (point_in_rect(mx, my, cx, cy + r * 24, cw, 22)) return g_files_scroll + r;
+    return -1;
+}
 
 static void handle_files_click(const GuiWindow *w, int32_t mx, int32_t my) {
     int32_t cx = w->x + 12;
@@ -1917,28 +1970,27 @@ static void handle_files_click(const GuiWindow *w, int32_t mx, int32_t my) {
     files_refresh();
     if (g_files_edit_mode != 0) {
         if (point_in_rect(mx, my, cx + cw - 106, cy, 48, 22)) {
-            files_commit_edit();
+            if (g_files_edit_mode == 3) files_confirm_delete();
+            else files_commit_edit();
         } else if (point_in_rect(mx, my, cx + cw - 54, cy, 54, 22)) {
             g_files_edit_mode = 0;
+            g_files_delete_path[0] = '\0';
             ksnprintf(g_files_status, sizeof(g_files_status), "Abgebrochen");
         }
         return;
     }
 
-    int max_rows = (w->h - (cy - w->y) - 34) / 24;
-    for (int r = 0; r < max_rows && (g_files_scroll + r) < g_fcount; r++) {
-        int i = g_files_scroll + r;
-        int32_t ry = cy + r * 24;
-        if (point_in_rect(mx, my, cx, ry, cw, 22)) {
-            if (g_files_sel == i) {
-                files_open_selected();
-            } else {
-                g_files_sel = i;
-                ksnprintf(g_files_status, sizeof(g_files_status), "%s: zweiter Klick öffnet, ziehen legt ein Symbol an", g_fitems[i].name);
-                g_fdrag = i; g_fdrag_x = mx; g_fdrag_y = my;
-            }
+    int i = files_row_at(w, mx, my);
+    if (i >= 0) {
+        if (!files_path_fits(g_files_cwd, g_fitems[i].name)) {
+            ksnprintf(g_files_status, sizeof(g_files_status), "Pfad ist zu lang");
             return;
         }
+        g_fdrag_open = g_files_sel == i;
+        g_files_sel = i;
+        files_join_path(g_files_cwd, g_fitems[i].name, g_fdrag_path, sizeof(g_fdrag_path));
+        g_fdrag = i; g_fdrag_x = mx; g_fdrag_y = my;
+        ksnprintf(g_files_status, sizeof(g_files_status), "%s: zweiter Klick öffnet, auf Ordner ziehen kopiert", g_fitems[i].name);
     }
 }
 
@@ -2433,6 +2485,15 @@ static void handle_key(char c) {
     if (foc == WIN_BROWSER) { apps_key_browser(c); return; }
     if (foc == WIN_GEMINI) { apps_key_gemini(c); return; }
     if (foc == WIN_FILES && g_files_edit_mode != 0) {
+        if (g_files_edit_mode == 3) {
+            if (c == '\n') files_confirm_delete();
+            else if (c == 27) {
+                g_files_edit_mode = 0;
+                g_files_delete_path[0] = '\0';
+                ksnprintf(g_files_status, sizeof(g_files_status), "Abgebrochen");
+            }
+            return;
+        }
         size_t len = kstrlen(g_files_input);
         if (c == '\n') {
             files_commit_edit();
@@ -2594,13 +2655,26 @@ static void desk_pointer(int32_t mx, int32_t my, uint32_t btn, uint32_t prev) {
         }
     }
     if (g_fdrag >= 0 && !(btn & 1)) {
-        int i = g_fdrag;
         int32_t fx = mx - g_fdrag_x, fy = my - g_fdrag_y;
+        int dragged = fx > 8 || fx < -8 || fy > 8 || fy < -8;
         g_fdrag = -1;
-        if ((fx > 8 || fx < -8 || fy > 8 || fy < -8) && window_at(mx, my) < 0 && my > TOPBAR_H && i < g_fcount) {
-            char full[PATH_CAP];
-            files_join_path(g_files_cwd, g_fitems[i].name, full, sizeof(full));
-            (void)desk_new(full, mx - DESK_CELL_W / 2, my - 20);
+        if (!dragged && g_fdrag_open) {
+            open_path(g_fdrag_path, 0);
+        } else if (dragged && window_at(mx, my) < 0 && my > TOPBAR_H) {
+            if (!desk_new(g_fdrag_path, mx - DESK_CELL_W / 2, my - 20))
+                ksnprintf(g_files_status, sizeof(g_files_status), "Desktop-Symbol konnte nicht erstellt werden");
+        } else if (dragged && window_at(mx, my) == WIN_FILES) {
+            const GuiWindow inner = content_win(WIN_FILES);
+            files_refresh();
+            int target = files_row_at(&inner, mx, my);
+            if (target >= 0 && g_fitems[target].type == VFS_DIR &&
+                files_path_fits(g_files_cwd, g_fitems[target].name)) {
+                char dir[PATH_CAP];
+                files_join_path(g_files_cwd, g_fitems[target].name, dir, sizeof(dir));
+                files_copy_to(g_fdrag_path, dir);
+            } else {
+                ksnprintf(g_files_status, sizeof(g_files_status), "Datei auf einen Ordner ziehen");
+            }
         }
     }
 }
@@ -2617,7 +2691,7 @@ static void draw_menu_popups(void) {
     }
     ps2_mouse_get_state(&mx, &my, &b);
     if (g_di_moving && desk_get(g_di_press)) draw_desk_icon(desk_get(g_di_press), mx - g_di_dx, my - g_di_dy, 1);
-    if (g_fdrag >= 0 && g_fdrag < g_fcount && (b & 1) && window_at(mx, my) < 0) {
+    if (g_fdrag >= 0 && g_fdrag < g_fcount && (b & 1)) {
         IconKind k;
         uint32_t c;
         icon_look(g_fitems[g_fdrag].name, &k, &c);
@@ -2983,6 +3057,10 @@ static int menu_state(int cmd) {
 }
 
 static void files_command(int cmd) {
+    if (g_files_edit_mode == 3) {
+        ksnprintf(g_files_status, sizeof(g_files_status), "Löschen zuerst bestätigen oder abbrechen");
+        return;
+    }
     VfsItem *it = files_selected();
     char full[PATH_CAP];
     if (it) files_join_path(g_files_cwd, it->name, full, sizeof(full));
@@ -3261,9 +3339,17 @@ void gui_run(const char *cpu_brand, const char *cpu_vendor) {
             }
         }
 
-        int moved = ps2_mouse_consume_dirty();
+        int32_t old_mx = mx, old_my = my;
+        int mouse_event = ps2_mouse_next_event(&mx, &my, &btn);
+        int moved = mx != old_mx || my != old_my;
+        (void)ps2_mouse_consume_dirty();
         int32_t wheel = ps2_mouse_consume_wheel();
-        ps2_mouse_get_state(&mx, &my, &btn);
+        if (mouse_event) had_event = 1;
+        if (ps2_mouse_take_overflow()) {
+            serial_puts("[GUI ] Mouse event queue overflow; input resynchronized\n");
+            show_toast("Mausereignisse verloren; bitte erneut klicken");
+            dirty = 1;
+        }
         int cursor_only = 0;
         if (wheel != 0 || btn != prev_btn) {
             had_event = 1; dirty = 1;

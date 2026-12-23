@@ -29,6 +29,7 @@ static SyscallHandler g_syscall_handler = 0;
 
 extern uint64_t isr_stub_table[50];
 extern void isr_stub_128(void);
+extern void isr_stub_255(void);
 
 static const char *exception_names[32] = {
     "Division Error (#DE)",
@@ -85,6 +86,9 @@ void syscall_register_handler(SyscallHandler handler)
 
 uint64_t isr_handler(InterruptFrame *frame)
 {
+    if (frame->int_no == 255)
+        return (uint64_t)(uintptr_t)frame;
+
     if (frame->int_no == 128) {
         if (g_syscall_handler)
             return g_syscall_handler(frame);
@@ -158,6 +162,7 @@ void idt_init(void)
     }
     /* Vector 0x80 (128): User-callable syscall gate (DPL=3 -> 0xEE) */
     idt_set_gate(128, (uint64_t)(uintptr_t)isr_stub_128, 0xEE);
+    idt_set_gate(255, (uint64_t)(uintptr_t)isr_stub_255, 0x8E);
 
     idt_ptr.limit = (uint16_t)(sizeof(idt) - 1);
     idt_ptr.base  = (uint64_t)(uintptr_t)&idt;

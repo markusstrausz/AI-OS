@@ -24,6 +24,7 @@ uint64_t fat32v_free_kib(int vol);
 int  fat32v_stat(int vol, const char *rel_path, int *is_dir_out, size_t *size_out);
 int  fat32v_read_file(int vol, const char *rel_path, uint8_t **buf_out, size_t *size_out);
 int  fat32v_write_file(int vol, const char *rel_path, const void *data, size_t size);
+int  fat32v_create_file(int vol, const char *rel_path, const void *data, size_t size);
 int  fat32v_mkdir(int vol, const char *rel_path);
 int  fat32v_delete(int vol, const char *rel_path);
 int  fat32v_list(int vol, const char *rel_dir, Fat32DirItem *out_items, int max_out);
