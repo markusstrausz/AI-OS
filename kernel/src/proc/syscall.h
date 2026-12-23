@@ -47,6 +47,8 @@
 #define SYS_TIME         41  /* () -> Unix time in seconds */
 #define SYS_DISK_READY   42  /* () -> 1 if /disk is a mounted drive, 0 if it only lives in RAM */
 #define SYS_WIN_RESIZE  43  /* (handle, w<<16|h, &va) new picture size; (handle, 0, min_w<<16|min_h) = can draw in any size */
+#define SYS_GETUID      44
+#define SYS_GETGID      45
 #define SYS_EXIT        60
 
 #define SYS_O_RDONLY    0x000

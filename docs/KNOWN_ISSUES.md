@@ -8,7 +8,7 @@
 - **Kein USB-Ethernet / Tethering (`usb-net`):** Trotz vorhandenem xHCI-Stack gibt es noch keinen CDC-ECM- oder RNDIS-Netzwerktreiber.
 - **Keine modernen Gigabit-LAN-Treiber:** Karten wie Intel `e1000e`/`igb` oder Realtek `RTL8111/RTL8168` werden noch nicht unterstützt.
 - **TLS: verbleibende Grenzen der Zertifikatsprüfung (`x509.c`):**
-  - Keine Sperrprüfung (CRL/OCSP), keine P-521- oder Ed25519-Zertifikate, keine IPv6-SANs. Server mit P-384-Serverzertifikat können den Handshake ablehnen, weil der Client `secp384r1` nicht anbietet.
+  - Lokale Sperrprüfung unterstützt HEX-Seriennummern in `/disk/revoked_serials.txt` oder `/home/revoked_serials.txt`, getrennt durch Leerzeichen, Doppelpunkte oder Zeilenumbrüche. Keine Netzwerk-Sperrprüfung (CRL/OCSP); keine P-521- oder Ed25519-Zertifikate, keine IPv6-SANs. Server mit P-384-Serverzertifikat können den Handshake ablehnen, weil der Client `secp384r1` nicht anbietet.
   - Die Uhrzeit kommt unauthentifiziert per NTP, ersatzweise aus der CMOS-Uhr. Wer NTP fälscht, kann abgelaufene Zertifikate wieder gültig erscheinen lassen.
   - Die Root-Liste ist einkompiliert und muss mit `tools/gen_ca_roots.py` aktualisiert werden (eigene CA: `--extra`).
 

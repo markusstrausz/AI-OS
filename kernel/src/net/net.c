@@ -276,6 +276,7 @@ void net_get_diag(NetDiagStats *out)
 static volatile int      g_ntp_got = 0;
 static uint64_t          g_ntp_epoch_sec = 0;
 static uint64_t          g_ntp_sync_ms   = 0;
+static volatile uint32_t g_ntp_wait_ip = 0;
 
 /* Multi-socket TCP state */
 #define MAX_TCP_SOCKETS 16
@@ -881,14 +882,18 @@ static void handle_ipv4(const uint8_t *frame, const uint8_t *payload, size_t len
         } else if (sport == 53) {
             handle_dns_rx(upay, ulen);
         } else if (sport == 123 && ulen >= 48) {
-            uint32_t ntp_sec = ((uint32_t)upay[40] << 24)
-                             | ((uint32_t)upay[41] << 16)
-                             | ((uint32_t)upay[42] << 8)
-                             | (uint32_t)upay[43];
-            if (ntp_sec > 2208988800u) {
-                g_ntp_epoch_sec = (uint64_t)ntp_sec - 2208988800ULL;
-                g_ntp_sync_ms   = timer_uptime_ms();
-                g_ntp_got       = 1;
+            if (g_ntp_wait_ip != 0 && ip->src_ip == g_ntp_wait_ip &&
+                (upay[0] & 0x38u) == 0x20u && (upay[0] & 0x07u) == 4u &&
+                upay[1] != 0 && upay[1] <= 15) {
+                uint32_t ntp_sec = ((uint32_t)upay[40] << 24)
+                                 | ((uint32_t)upay[41] << 16)
+                                 | ((uint32_t)upay[42] << 8)
+                                 | (uint32_t)upay[43];
+                if (ntp_sec > 2208988800u && ntp_sec < 4070908800u) {
+                    g_ntp_epoch_sec = (uint64_t)ntp_sec - 2208988800ULL;
+                    g_ntp_sync_ms   = timer_uptime_ms();
+                    g_ntp_got       = 1;
+                }
             }
         }
     } else if (ip->proto == IP_PROTO_TCP) {
@@ -1210,6 +1215,7 @@ int net_ntp_sync(uint32_t server_ip_or_zero)
         return -1;
 
     uint32_t srv = server_ip_or_zero ? server_ip_or_zero : 0xD8EF2300u; /* 216.239.35.0 time.google.com */
+    g_ntp_wait_ip = srv;
     uint8_t ntp[48];
     kmemset(ntp, 0, sizeof(ntp));
     ntp[0] = 0x1B; /* LI=0, VN=3, Mode=3 (Client) */

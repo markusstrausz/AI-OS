@@ -923,7 +923,7 @@ static void extract_cert_cn(const uint8_t *cert, size_t len, char *cn_out, size_
     }
 }
 
-/* Unix time for certificate checks: NTP if available, else the CMOS clock. */
+/* Unix time for certificate checks: require a synchronized network clock. */
 static int64_t tls_now(void)
 {
     static uint64_t next_try = 0;
@@ -937,7 +937,7 @@ static int64_t tls_now(void)
         if (t >= g_ca_roots_built)
             return t;
     }
-    return rtc_read_unix();
+    return g_ca_roots_built - 1;
 }
 
 /* Certificate message body: 24-bit list length, then 24-bit length + DER each */

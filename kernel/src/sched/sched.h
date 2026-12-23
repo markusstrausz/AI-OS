@@ -19,6 +19,8 @@ typedef void (*SchedExitHook)(uint32_t pid);
 
 typedef struct {
     uint32_t  pid;
+    uint16_t  uid;
+    uint16_t  gid;
     char      name[24];
     TaskState state;
     uint64_t  rsp;
@@ -53,6 +55,8 @@ void     sched_reap_dead(void);
 void     sched_set_mem(uint32_t pid, uint64_t mem_bytes);
 int      sched_set_priority(uint32_t pid, uint8_t priority);
 uint32_t sched_current_pid(void);
+uint16_t sched_current_uid(void);
+uint16_t sched_current_gid(void);
 Task    *sched_current_task(void);
 int      sched_is_pid_alive(uint32_t pid);
 void     sched_register_exit_hook(SchedExitHook hook);

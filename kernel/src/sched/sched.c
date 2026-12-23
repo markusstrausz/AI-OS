@@ -23,6 +23,25 @@ static uint32_t g_next_pid = 1;
 static SchedExitHook g_exit_hooks[MAX_EXIT_HOOKS];
 static int g_exit_hook_count = 0;
 
+static uint32_t alloc_pid(void)
+{
+    for (uint32_t n = 0; n < UINT32_MAX; ++n) {
+        uint32_t candidate = g_next_pid++;
+        if (candidate == 0)
+            candidate = g_next_pid++;
+        int in_use = 0;
+        for (int i = 0; i < MAX_TASKS; ++i) {
+            if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].pid == candidate) {
+                in_use = 1;
+                break;
+            }
+        }
+        if (!in_use)
+            return candidate;
+    }
+    return 0;
+}
+
 static void notify_exit_hooks(uint32_t pid)
 {
     for (int i = 0; i < g_exit_hook_count; ++i) {
@@ -74,6 +93,8 @@ void sched_init(void)
     __asm__ volatile("mov %%rsp, %0" : "=r"(cur_rsp));
 
     g_tasks[0].pid        = 0;
+    g_tasks[0].uid        = 0;
+    g_tasks[0].gid        = 0;
     kstrncpy(g_tasks[0].name, "desktop", sizeof(g_tasks[0].name));
     g_tasks[0].state      = TASK_RUNNING;
     g_tasks[0].rsp        = cur_rsp;
@@ -97,6 +118,8 @@ void sched_init(void)
         0,
         0);
     g_idle_task.pid        = 999;
+    g_idle_task.uid        = 0;
+    g_idle_task.gid        = 0;
     kstrncpy(g_idle_task.name, "idle", sizeof(g_idle_task.name));
     g_idle_task.state      = TASK_READY;
     g_idle_task.rsp        = (uint64_t)(uintptr_t)iframe;
@@ -169,7 +192,16 @@ int sched_spawn_kernel(const char *name, TaskEntry entry, void *arg)
 
     Task *t = &g_tasks[slot];
     kmemset(t, 0, sizeof(*t));
-    t->pid         = g_next_pid++;
+    t->pid         = alloc_pid();
+    if (t->pid == 0) {
+        kfree(kstack);
+        irq_restore(flags);
+        return -1;
+    }
+    t->uid         = 0;
+    t->gid         = 0;
+    t->uid         = 0;
+    t->gid         = 0;
     kstrncpy(t->name, name ? name : "kthread", sizeof(t->name));
     t->state       = TASK_READY;
     t->rsp         = (uint64_t)(uintptr_t)frame;
@@ -227,7 +259,12 @@ int sched_spawn_user_args(const char *name, uint64_t entry_rip, uint64_t user_rs
 
     Task *t = &g_tasks[slot];
     kmemset(t, 0, sizeof(*t));
-    t->pid         = g_next_pid++;
+    t->pid         = alloc_pid();
+    if (t->pid == 0) {
+        kfree(kstack);
+        irq_restore(flags);
+        return -1;
+    }
     kstrncpy(t->name, name ? name : "userapp", sizeof(t->name));
     t->state       = TASK_READY;
     t->rsp         = (uint64_t)(uintptr_t)frame;
@@ -465,6 +502,16 @@ void sched_set_mem(uint32_t pid, uint64_t mem_bytes)
 uint32_t sched_current_pid(void)
 {
     return g_on_idle ? g_idle_task.pid : g_tasks[g_current_idx].pid;
+}
+
+uint16_t sched_current_uid(void)
+{
+    return g_on_idle ? g_idle_task.uid : g_tasks[g_current_idx].uid;
+}
+
+uint16_t sched_current_gid(void)
+{
+    return g_on_idle ? g_idle_task.gid : g_tasks[g_current_idx].gid;
 }
 
 Task *sched_current_task(void)

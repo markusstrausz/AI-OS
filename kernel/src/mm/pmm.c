@@ -5,6 +5,7 @@
 #include "../lib/sync.h"
 
 static uint8_t *g_bitmap = 0;
+static uint8_t *g_reserved_bitmap = 0;
 static uint64_t g_bitmap_size = 0;
 static uint64_t g_highest_addr = 0;
 static uint64_t g_total_pages = 0;
@@ -36,6 +37,21 @@ static inline void bitmap_clear(uint64_t page)
 static inline int bitmap_test(uint64_t page)
 {
     return (g_bitmap[page / 8] & (uint8_t)(1u << (page % 8))) != 0;
+}
+
+static inline void reserved_set(uint64_t page)
+{
+    g_reserved_bitmap[page / 8] |= (uint8_t)(1u << (page % 8));
+}
+
+static inline void reserved_clear(uint64_t page)
+{
+    g_reserved_bitmap[page / 8] &= (uint8_t)~(1u << (page % 8));
+}
+
+static inline int reserved_test(uint64_t page)
+{
+    return (g_reserved_bitmap[page / 8] & (uint8_t)(1u << (page % 8))) != 0;
 }
 
 uint64_t pmm_hhdm_offset(void)
@@ -78,6 +94,9 @@ void pmm_init(const struct limine_memmap_response *memmap, uint64_t hhdm_offset)
     g_highest_addr = align_up(g_highest_addr, PAGE_SIZE);
     g_total_pages  = g_highest_addr / PAGE_SIZE;
     g_bitmap_size  = align_up((g_total_pages + 7) / 8, PAGE_SIZE);
+    uint64_t bitmap_pair_size = g_bitmap_size * 2ULL;
+    if (bitmap_pair_size < g_bitmap_size)
+        kernel_panic("PMM: bitmap size overflow");
 
     uint64_t bitmap_phys = 0;
     for (uint64_t i = 0; i < memmap->entry_count; ++i) {
@@ -90,7 +109,7 @@ void pmm_init(const struct limine_memmap_response *memmap, uint64_t hhdm_offset)
             continue;
         if (base < 0x100000ULL)
             base = 0x100000ULL;
-        if (end > base && (end - base) >= g_bitmap_size) {
+        if (end > base && (end - base) >= bitmap_pair_size) {
             bitmap_phys = base;
             break;
         }
@@ -104,7 +123,9 @@ void pmm_init(const struct limine_memmap_response *memmap, uint64_t hhdm_offset)
     }
 
     g_bitmap = (uint8_t *)(uintptr_t)phys_to_virt(bitmap_phys);
+    g_reserved_bitmap = g_bitmap + g_bitmap_size;
     kmemset(g_bitmap, 0xFF, (size_t)g_bitmap_size);
+    kmemset(g_reserved_bitmap, 0xFF, (size_t)g_bitmap_size);
     g_used_pages = g_total_pages;
 
     for (uint64_t i = 0; i < memmap->entry_count; ++i) {
@@ -120,17 +141,18 @@ void pmm_init(const struct limine_memmap_response *memmap, uint64_t hhdm_offset)
                 bitmap_clear(p);
                 --g_used_pages;
             }
+            reserved_clear(p);
         }
     }
 
     /* Reserve bitmap's own physical pages */
     uint64_t bmp_start = bitmap_phys / PAGE_SIZE;
-    uint64_t bmp_pages = g_bitmap_size / PAGE_SIZE;
+    uint64_t bmp_pages = bitmap_pair_size / PAGE_SIZE;
     for (uint64_t p = bmp_start; p < bmp_start + bmp_pages && p < g_total_pages; ++p) {
-        if (!bitmap_test(p)) {
-            bitmap_set(p);
+        if (!bitmap_test(p))
             ++g_used_pages;
-        }
+        bitmap_set(p);
+        reserved_set(p);
     }
 
     g_search_hint = 1;
@@ -203,6 +225,11 @@ void pmm_free_pages(uint64_t phys_addr, size_t count)
         uint64_t p = start + k;
         if (p == 0 || p >= g_total_pages) {
             serial_printf("[PMM ] WARN out-of-range free page=%llu\n", (unsigned long long)p);
+            break;
+        }
+        if (reserved_test(p)) {
+            serial_printf("[PMM ] WARN refused to free reserved page phys=0x%llx\n",
+                          (unsigned long long)(p * PAGE_SIZE));
             break;
         }
         if (bitmap_test(p)) {

@@ -80,6 +80,8 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
 
     uint64_t mapped_bytes = 0;
 
+    const uint64_t ustack_base = 0x00007FFFFFE00000ULL;
+    const uint64_t ustack_end = ustack_base + 64ULL * PAGE_SIZE;
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
         uint64_t ph_span = (uint64_t)i * eh->e_phentsize;
         if (eh->e_phoff > raw_size || ph_span > raw_size - eh->e_phoff ||
@@ -104,6 +106,11 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
 
         uint64_t seg_start = ph->p_vaddr & ~(PAGE_SIZE - 1);
         uint64_t seg_end   = (ph->p_vaddr + ph->p_memsz + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+        if (seg_start < ustack_end && seg_end > ustack_base) {
+            serial_printf("[ELF ] PT_LOAD segment overlaps reserved user stack in %s\n", vfs_path);
+            vmm_free_user_pml4(user_pml4);
+            return -4;
+        }
         uint64_t flags     = VMM_PRESENT | VMM_USER;
         if (ph->p_flags & PF_W) flags |= VMM_WRITE;
         if (!(ph->p_flags & PF_X)) flags |= VMM_NX;
@@ -145,7 +152,6 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
     }
 
     /* Map 256 KiB user stack from 0x00007FFFFFE00000 */
-    uint64_t ustack_base = 0x00007FFFFFE00000ULL;
     uint64_t stack_pages = 64;
     for (uint64_t p = 0; p < stack_pages; ++p) {
         uint64_t sp_pa = pmm_alloc_page();

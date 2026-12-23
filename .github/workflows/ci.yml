@@ -1,0 +1,36 @@
+name: AI-OS CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  windows-tests:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install MSYS2 build dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-qemu
+            xorriso
+      - name: Run host unit tests
+        shell: pwsh
+        run: |
+          $clang = "C:\msys64\ucrt64\bin\clang.exe"
+          if (-not (Test-Path $clang)) { throw "MSYS2 clang not found" }
+          & .\tools\test.ps1
+      - name: Build BIOS and UEFI images
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+      - name: Run BIOS and UEFI QEMU smoke tests
+        shell: pwsh
+        run: python tools/qemu_boot_test.py --mode both --timeout 45 --log-dir build\qemu-ci

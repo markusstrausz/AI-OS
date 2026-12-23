@@ -5,7 +5,7 @@ param(
     [switch]$NoAudio
 )
 
-$ErrorActionPreference = "Continue"
+$ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildDir = Join-Path $Root "build"
 $UserBuildDir = Join-Path $BuildDir "user"
@@ -20,6 +20,12 @@ $Nasm = "C:\msys64\ucrt64\bin\nasm.exe"
 $Xorriso = "C:\msys64\usr\bin\xorriso.exe"
 $LimineExe = Join-Path $Root "limine\limine.exe"
 $Qemu = "C:\msys64\ucrt64\bin\qemu-system-x86_64.exe"
+
+foreach ($Tool in @($Clang, $Lld, $Nasm, $Xorriso, $LimineExe)) {
+    if (-not (Test-Path $Tool)) {
+        throw "Required build tool not found: $Tool"
+    }
+}
 
 if ($Clean -and (Test-Path $BuildDir)) {
     Remove-Item -Recurse -Force $BuildDir

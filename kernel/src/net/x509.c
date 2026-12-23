@@ -3,12 +3,15 @@
 #include "cpu/rtc.h"
 #include "lib/kstring.h"
 #include "mm/heap.h"
+#include "fs/vfs.h"
 
 /* =========================================================================
  * X.509 path validation for TLS servers (RFC 5280 / RFC 6125 subset):
  * signatures, validity, basicConstraints, keyUsage, extendedKeyUsage,
  * name constraints (DNS/IP) and subjectAltName. Everything that is critical
- * and not understood is rejected. No revocation checking (CRL/OCSP).
+ * and not understood is rejected. Local certificate serial revocation is
+ * supported through /disk/revoked_serials.txt or /home/revoked_serials.txt.
+ * Network CRL/OCSP mechanisms are not implemented.
  * ========================================================================= */
 
 #define MAX_SIG_CHECKS 24 /* bounds the work a hostile chain can cause */
@@ -74,6 +77,7 @@ enum {
 typedef struct {
     Der      tbs;               /* signed bytes */
     Der      issuer, subject;   /* DER Names, with header */
+    Der      serial;
     int64_t  not_before, not_after;
     PubKey   key;
     PkType   sig_type;          /* PK_RSA or PK_EC_P256 (= any ECDSA) */
@@ -245,7 +249,7 @@ static int parse_cert(const X509Blob *in, Cert *c)
     if (der_empty(&c->sig) || *c->sig.p++ != 0) return 0;
 
     if (!der_expect(&tbs, 0xA0, &b) || !der_expect(&b, 0x02, &w) || !der_is(&w, "\x02", 1)) return 0; /* v3 */
-    if (!der_expect(&tbs, 0x02, &b)) return 0; /* serial */
+    if (!der_expect(&tbs, 0x02, &c->serial)) return 0; /* serial */
     if (!der_expect(&tbs, 0x30, &alg2) || !der_same(&alg, &alg2)) return 0;
     parse_sig_alg(alg, c);
     if (!der_next(&tbs, &tag, &b, &c->issuer) || tag != 0x30) return 0;
@@ -433,6 +437,61 @@ static int find_path(Path *v, const Cert *cur, int depth)
     return 0;
 }
 
+static int hex_nibble(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int serial_is_revoked(const Der *serial)
+{
+    static const char *const paths[] = { "/disk/revoked_serials.txt", "/home/revoked_serials.txt" };
+    const uint8_t *sp = serial->p;
+    size_t sn = der_len(serial);
+    if (sn > 1 && sp[0] == 0) { ++sp; --sn; }
+
+    for (size_t pi = 0; pi < sizeof(paths) / sizeof(paths[0]); ++pi) {
+        const void *raw = 0;
+        size_t raw_len = 0;
+        if (vfs_read_file(paths[pi], &raw, &raw_len) != 0 || !raw)
+            continue;
+        const char *text = (const char *)raw;
+        size_t i = 0;
+        while (i < raw_len) {
+            size_t line = i;
+            while (i < raw_len && text[i] != '\n' && text[i] != '\r') ++i;
+            size_t j = line;
+            uint8_t out[64];
+            size_t bn = 0;
+            int hi = -1;
+            while (j < i) {
+                char c = text[j++];
+                if (c == ':' || c == ' ' || c == '\t') continue;
+                int h = hex_nibble(c);
+                if (h < 0) { bn = (size_t)-1; break; }
+                if (hi < 0) hi = h;
+                else {
+                    if (bn >= sizeof(out)) { bn = (size_t)-1; break; }
+                    out[bn++] = (uint8_t)((hi << 4) | h);
+                    hi = -1;
+                }
+            }
+            if (hi >= 0) bn = (size_t)-1;
+            if (bn != (size_t)-1) {
+                const uint8_t *rp = out;
+                size_t rn = bn;
+                if (rn > 1 && rp[0] == 0) { ++rp; --rn; }
+                if (rn == sn && kmemcmp(rp, sp, sn) == 0)
+                    return 1;
+            }
+            while (i < raw_len && (text[i] == '\n' || text[i] == '\r')) ++i;
+        }
+    }
+    return 0;
+}
+
 static X509Err verify_path(Path *v, const X509Blob *certs, int count, PubKey *leaf_key)
 {
     Cert *leaf = &v->certs[0];
@@ -446,6 +505,7 @@ static X509Err verify_path(Path *v, const X509Blob *certs, int count, PubKey *le
 
     X509Err e = check_time(v, leaf);
     if (e != X509_OK) return e;
+    if (serial_is_revoked(&leaf->serial)) return X509_ERR_REVOKED;
     if (leaf->bad_critical || leaf->key.type == PK_NONE) return X509_ERR_UNSUPPORTED;
     if (((leaf->exts & EXT_KU) && !(leaf->key_usage & KU_DIGITAL_SIGNATURE)) ||
         ((leaf->exts & EXT_EKU) && !leaf->eku_server))
@@ -515,6 +575,7 @@ const char *x509_strerror(X509Err e)
         case X509_ERR_USAGE:         return "certificate not allowed for this use";
         case X509_ERR_CONSTRAINT:    return "CA constraint violated";
         case X509_ERR_SIGNATURE:     return "bad certificate signature";
+        case X509_ERR_REVOKED:       return "certificate is on the local revocation list";
         case X509_ERR_UNTRUSTED:     return "unknown certificate authority";
     }
     return "certificate error";

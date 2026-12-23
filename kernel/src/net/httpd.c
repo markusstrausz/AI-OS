@@ -82,7 +82,8 @@ static void serve_client(int cs)
     if (data && sz > 0) {
         ksnprintf(hdr, sizeof(hdr),
                   "HTTP/1.0 200 OK\r\nServer: MariniOS/1.0\r\nContent-Type: %s\r\n"
-                  "Content-Length: %llu\r\nConnection: close\r\n\r\n",
+                  "Content-Length: %llu\r\nX-Content-Type-Options: nosniff\r\n"
+                  "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
                   mime_for(path), (unsigned long long)sz);
         net_tcp_send(cs, hdr, kstrlen(hdr));
         net_tcp_send(cs, data, sz);
@@ -90,7 +91,8 @@ static void serve_client(int cs)
         static const char body404[] = "<h1>404 Not Found</h1><p>MariniOS httpd</p>";
         ksnprintf(hdr, sizeof(hdr),
                   "HTTP/1.0 404 Not Found\r\nServer: MariniOS/1.0\r\nContent-Type: text/html\r\n"
-                  "Content-Length: %llu\r\nConnection: close\r\n\r\n",
+                  "Content-Length: %llu\r\nX-Content-Type-Options: nosniff\r\n"
+                  "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
                   (unsigned long long)(sizeof(body404) - 1));
         net_tcp_send(cs, hdr, kstrlen(hdr));
         net_tcp_send(cs, body404, sizeof(body404) - 1);

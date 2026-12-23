@@ -277,6 +277,13 @@ static uint64_t handle_syscall(InterruptFrame *frame)
                 frame->rax = (uint64_t)-1;
                 break;
             }
+            if ((kfd->flags & SYS_O_WRONLY) == 0 &&
+                (kfd->flags & SYS_O_RDWR) == 0) {
+                spinlock_release(&g_fd_lock, fl);
+                kfree(tmp);
+                frame->rax = (uint64_t)-1;
+                break;
+            }
             if (kfd->flags & SYS_O_APPEND)
                 kfd->pos = kfd->size;
             if (len > MAX_FD_SIZE || kfd->pos > MAX_FD_SIZE - len) {
@@ -324,6 +331,18 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             break;
         }
         int oflags = (int)a2;
+        {
+            int allowed = SYS_O_RDONLY | SYS_O_WRONLY | SYS_O_RDWR |
+                          SYS_O_CREAT | SYS_O_TRUNC | SYS_O_APPEND;
+            if ((oflags & ~allowed) != 0 ||
+                ((oflags & (SYS_O_WRONLY | SYS_O_RDWR)) == (SYS_O_WRONLY | SYS_O_RDWR)))
+            {
+                frame->rax = (uint64_t)-1;
+                break;
+            }
+            if ((oflags & (SYS_O_WRONLY | SYS_O_RDWR)) == 0)
+                oflags |= SYS_O_RDONLY;
+        }
         const void *rdata = 0;
         size_t rsize = 0;
         int exists = (vfs_read_file(path, &rdata, &rsize) == 0);
@@ -425,6 +444,12 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             frame->rax = (uint64_t)-1;
             break;
         }
+        if ((kfd->flags & SYS_O_WRONLY) != 0 &&
+            (kfd->flags & SYS_O_RDWR) == 0) {
+            spinlock_release(&g_fd_lock, fl);
+            frame->rax = (uint64_t)-1;
+            break;
+        }
         size_t avail = (kfd->pos < kfd->size) ? (kfd->size - kfd->pos) : 0;
         size_t n = (len < avail) ? len : avail;
         if (n > 0) {
@@ -466,6 +491,10 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         int fd = (int)a1;
         int64_t off = (int64_t)a2;
         int whence = (int)a3;
+        if (whence < 0 || whence > 2) {
+            frame->rax = (uint64_t)-1;
+            break;
+        }
         uint64_t fl = spinlock_acquire(&g_fd_lock);
         KernelFd *kfd = find_proc_fd(cur->pid, fd);
         if (!kfd) {
@@ -475,9 +504,23 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         }
         int64_t np = 0;
         if (whence == 0) np = off;
-        else if (whence == 1) np = (int64_t)kfd->pos + off;
-        else if (whence == 2) np = (int64_t)kfd->size + off;
-        else { spinlock_release(&g_fd_lock, fl); frame->rax = (uint64_t)-1; break; }
+        else if (whence == 1) {
+            if ((off > 0 && kfd->pos > (size_t)(INT64_MAX - off)) ||
+                (off < 0 && kfd->pos < (size_t)(-(off + 1)))) {
+                spinlock_release(&g_fd_lock, fl);
+                frame->rax = (uint64_t)-1;
+                break;
+            }
+            np = (int64_t)kfd->pos + off;
+        } else {
+            if ((off > 0 && kfd->size > (size_t)(INT64_MAX - off)) ||
+                (off < 0 && kfd->size < (size_t)(-(off + 1)))) {
+                spinlock_release(&g_fd_lock, fl);
+                frame->rax = (uint64_t)-1;
+                break;
+            }
+            np = (int64_t)kfd->size + off;
+        }
         if (np < 0) np = 0;
         kfd->pos = (size_t)np;
         spinlock_release(&g_fd_lock, fl);
@@ -509,6 +552,11 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         int max_cnt = (int)a3;
         if (max_cnt > VFS_LIST_MAX) max_cnt = VFS_LIST_MAX;
         if (max_cnt <= 0 || copy_user_str(cr3, path, a1, sizeof(path)) < 0) {
+            frame->rax = (uint64_t)-1;
+            break;
+        }
+        if ((size_t)max_cnt > (UINT64_MAX - a2) / sizeof(SysDirent) ||
+            vmm_check_user_range(cr3, a2, (size_t)max_cnt * sizeof(SysDirent), 1) != 0) {
             frame->rax = (uint64_t)-1;
             break;
         }
@@ -894,6 +942,14 @@ static uint64_t handle_syscall(InterruptFrame *frame)
 
     case SYS_GETPID:
         frame->rax = sched_current_pid();
+        break;
+
+    case SYS_GETUID:
+        frame->rax = sched_current_uid();
+        break;
+
+    case SYS_GETGID:
+        frame->rax = sched_current_gid();
         break;
 
     case SYS_UPTIME:
