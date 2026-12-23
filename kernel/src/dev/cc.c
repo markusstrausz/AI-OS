@@ -10,7 +10,7 @@
  *   - functions (System V AMD64 ABI up to 6 args), recursion, main() -> sys_exit
  *   - if/else, while, for, break, continue, return, blocks {}
  *   - + - * / % & | ^ << >> == != < <= > >= && || ! = += -= ++ -- &var *ptr []
- *   - built-ins: print(), prints(), print_int(), sleep_ms(), yield(), getpid(), uptime(), exit()
+ *   - built-ins: print(), prints(), print_int(), printf(), sleep_ms(), yield(), getpid(), uptime(), exit()
  * ========================================================================= */
 
 #define CC_CODE_CAP   49152
@@ -501,6 +501,15 @@ static void expr_primary(CC *c)
         if (c->tok == '(') {
             next_tok(c);
             int argc = 0;
+            char printf_fmt[256];
+            int printf_literal = 0;
+            if (kstrcmp(name, "printf") == 0 && c->tok == TK_STR) {
+                size_t flen = (size_t)c->str_len < sizeof(printf_fmt) - 1
+                            ? (size_t)c->str_len : sizeof(printf_fmt) - 1;
+                kmemcpy(printf_fmt, c->str, flen);
+                printf_fmt[flen] = '\0';
+                printf_literal = 1;
+            }
             if (c->tok != ')') {
                 for (;;) {
                     expr(c);
@@ -522,11 +531,87 @@ static void expr_primary(CC *c)
             }
 
             /* Intercept built-in syscalls directly or call function */
-            if (kstrcmp(name, "print") == 0 || kstrcmp(name, "prints") == 0) {
+            if (kstrcmp(name, "printf") == 0 && printf_literal) {
+                int f_pr = get_or_add_func(c, "__rt_print");
+                int f_pi = get_or_add_func(c, "__rt_print_int");
+                int arg_index = 1;
+                /* Preserve variadic arguments because __rt_print/__rt_print_int
+                   use the same scratch registers. Push reverse, pop in format order. */
+                if (argc >= 6) em8(c, 0x41); em8(c, 0x51); /* push r9 */
+                if (argc >= 5) em8(c, 0x41); em8(c, 0x50); /* push r8 */
+                if (argc >= 4) em8(c, 0x51);                 /* push rcx */
+                if (argc >= 3) em8(c, 0x52);                 /* push rdx */
+                if (argc >= 2) em8(c, 0x56);                 /* push rsi */
+                char seg[256];
+                size_t seg_len = 0;
+                for (size_t i = 0; printf_fmt[i] != '\0'; ++i) {
+                    if (printf_fmt[i] != '%' || printf_fmt[i + 1] == '\0') {
+                        if (seg_len + 1 < sizeof(seg)) seg[seg_len++] = printf_fmt[i];
+                        continue;
+                    }
+                    if (seg_len > 0) {
+                        seg[seg_len] = '\0';
+                        uint32_t roff = add_rodata(c, seg, seg_len + 1);
+                        em_mov_rax_imm64(c, ELF_VBASE + CC_DATA_OFF + roff);
+                        em8(c, 0x48); em8(c, 0x89); em8(c, 0xC7);
+                        em8(c, 0xE8); uint32_t po = c->code_len;
+                        em32(c, c->funcs[f_pr].code_off - (po + 4));
+                        seg_len = 0;
+                    }
+                    char spec = printf_fmt[++i];
+                    if (spec == '%') {
+                        seg[0] = '%'; seg[1] = '\0';
+                        uint32_t roff = add_rodata(c, seg, 2);
+                        em_mov_rax_imm64(c, ELF_VBASE + CC_DATA_OFF + roff);
+                        em8(c, 0x48); em8(c, 0x89); em8(c, 0xC7);
+                        em8(c, 0xE8); uint32_t po = c->code_len;
+                        em32(c, c->funcs[f_pr].code_off - (po + 4));
+                        continue;
+                    }
+                    if (arg_index < argc) {
+                        em8(c, 0x5F); /* pop rdi: next variadic argument */
+                        if (spec == 's') {
+                            em8(c, 0xE8); uint32_t po = c->code_len;
+                            em32(c, c->funcs[f_pr].code_off - (po + 4));
+                        } else if (spec == 'd' || spec == 'i' || spec == 'u' ||
+                                   spec == 'x' || spec == 'X' || spec == 'p') {
+                            em8(c, 0xE8); uint32_t po = c->code_len;
+                            em32(c, c->funcs[f_pi].code_off - (po + 4));
+                        } else if (spec == 'c') {
+                            em8(c, 0x89); em8(c, 0xF8); /* mov eax,edi */
+                            em8(c, 0x48); em8(c, 0x83); em8(c, 0xEC); em8(c, 0x10);
+                            em8(c, 0x88); em8(c, 0x04); em8(c, 0x24);
+                            em8(c, 0x48); em8(c, 0x89); em8(c, 0xE6);
+                            em8(c, 0x48); em8(c, 0xC7); em8(c, 0xC2); em32(c, 1);
+                            em8(c, 0xBF); em32(c, 1);
+                            em8(c, 0xB8); em32(c, 1);
+                            em8(c, 0xCD); em8(c, 0x80);
+                            em8(c, 0x48); em8(c, 0x83); em8(c, 0xC4); em8(c, 0x10);
+                        }
+                        ++arg_index;
+                    }
+                }
+                if (seg_len > 0) {
+                    seg[seg_len] = '\0';
+                    uint32_t roff = add_rodata(c, seg, seg_len + 1);
+                    em_mov_rax_imm64(c, ELF_VBASE + CC_DATA_OFF + roff);
+                    em8(c, 0x48); em8(c, 0x89); em8(c, 0xC7);
+                    em8(c, 0xE8); uint32_t po = c->code_len;
+                    em32(c, c->funcs[f_pr].code_off - (po + 4));
+                }
+                for (int r = arg_index; r < argc; ++r)
+                    em_pop_rax(c);
+            } else if (kstrcmp(name, "printf") == 0) {
+                int f = get_or_add_func(c, "__rt_print");
+                add_call(c, (uint32_t)f);
+            } else if (kstrcmp(name, "print") == 0 || kstrcmp(name, "prints") == 0) {
                 int f = get_or_add_func(c, "__rt_print");
                 add_call(c, (uint32_t)f);
             } else if (kstrcmp(name, "print_int") == 0) {
                 int f = get_or_add_func(c, "__rt_print_int");
+                add_call(c, (uint32_t)f);
+            } else if (kstrcmp(name, "printf") == 0) {
+                int f = get_or_add_func(c, "__rt_print");
                 add_call(c, (uint32_t)f);
             } else if (kstrcmp(name, "sleep_ms") == 0) {
                 /* mov rax, 3; int 0x80 (rdi already holds ms) */
@@ -1139,7 +1224,6 @@ static void emit_runtime(CC *c)
     for (size_t i = 0; i < sizeof(pi_stub); ++i)
         em8(c, pi_stub[i]);
 
-    /* 4. __rt_win_open(title=rdi, w=rsi, h=rdx) */
     int f_wo = get_or_add_func(c, "__rt_win_open");
     c->funcs[f_wo].code_off = c->code_len;
     c->funcs[f_wo].defined  = 1;

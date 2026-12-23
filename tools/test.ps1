@@ -25,6 +25,8 @@ if ($null -ne $Python) {
     if ($LASTEXITCODE -ne 0) { throw "Browser feature test failed" }
     & $Python.Source (Join-Path $Root "tools/test_process_management.py")
     if ($LASTEXITCODE -ne 0) { throw "Process management test failed" }
+    & $Python.Source (Join-Path $Root "tools/test_native_printf.py")
+    if ($LASTEXITCODE -ne 0) { throw "Native printf test failed" }
 }
 
 $Common = @("-std=c11", "-I", $Root, "-I", (Join-Path $Root "limine"), "-I", (Join-Path $Root "kernel\src"), "-O2")

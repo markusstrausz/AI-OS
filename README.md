@@ -34,7 +34,7 @@ Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NO
 - **Hardware-Treiber (v0.8):** **SMP Multi-Core + LAPIC**, **AHCI SATA Disk (`sync`)**, **USB 3.0 xHCI HID (Tastatur & Maus)**, **Intel AC'97 PCM Audio + PC-Speaker**.
 - **Netzwerk (v0.9):** **Intel `e1000` & Realtek `RTL8139`**, **UDP**, **DHCP-Client**, **DNS-Resolver**, **NTP-Uhrzeit** (live in der Taskbar) sowie **TCP + HTTP/1.0 GET/POST**.
 - **Arbeiten & Selbstweiterentwicklung (v1.0):**
-  - **Eigener nativer x86-64 C-Compiler (`cc`):** Kompiliert C-Quelltext direkt im OS zu ausführbaren **Ring-3-ELF64-Binaries** (inkl. System V ABI, Funktionen, Rekursion, `if`/`else`/`while`/`for`, Pointer, Arrays, Syscall-Runtime `print`/`print_int`/`sleep_ms`/`getpid`/`uptime`).
+  - **Eigener nativer x86-64 C-Compiler (`cc`):** Kompiliert C-Quelltext direkt im OS zu ausführbaren **Ring-3-ELF64-Binaries** (inkl. System V ABI, Funktionen, Rekursion, `if`/`else`/`while`/`for`, Pointer, Arrays, Syscall-Runtime `print`/`prints`/`print_int`/`printf`/`sleep_ms`/`getpid`/`uptime`). `printf` unterstützt Literaltext sowie `%d`, `%i`, `%u`, `%x`, `%X`, `%p`, `%s`, `%c` und `%%`.
   - **Menüs statt Knopfleisten:** in allen Fenstern mit Befehlen und oben am Bildschirm (System, Desktop, Sichern); mit der Tastatur über `F10`.
   - **Fenster in jeder Größe:** an allen Rändern und Ecken ziehen, `+` oder Doppelklick auf den Titel füllt den Bildschirm. Programme ohne eigene Anpassung (Rechner, Spiele) werden mitvergrößert.
   - **Symbole auf dem Desktop:** verschieben, umbenennen, entfernen; neue für Programme, Dateien, Ordner und Webadressen (Menü Desktop, Rechtsklick oder aus dem Explorer ziehen).
