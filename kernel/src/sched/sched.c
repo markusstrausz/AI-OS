@@ -83,6 +83,8 @@ void sched_init(void)
     g_tasks[0].ticks_run  = 0;
     g_tasks[0].mem_bytes  = 65536ULL; /* 64 KiB Limine boot stack */
     g_tasks[0].is_user    = 0;
+    g_tasks[0].priority   = 2; /* Keep desktop responsive */
+    g_tasks[0].dyn_prio   = 2;
     fpu_init_state(g_tasks[0].fx_state);
 
     uint64_t idle_top = ((uint64_t)(uintptr_t)(g_idle_stack + sizeof(g_idle_stack))) & ~0xFULL;
@@ -143,12 +145,14 @@ int sched_spawn_kernel(const char *name, TaskEntry entry, void *arg)
     }
     if (slot < 0) {
         irq_restore(flags);
+        serial_printf("[SCHED] WARN task table full spawning kernel task '%s'\n", name ? name : "kthread");
         return -1;
     }
 
     void *kstack = kmalloc(KSTACK_SIZE);
     if (!kstack) {
         irq_restore(flags);
+        serial_printf("[SCHED] OOM allocating kstack for '%s'\n", name ? name : "task");
         return -1;
     }
 
@@ -174,6 +178,8 @@ int sched_spawn_kernel(const char *name, TaskEntry entry, void *arg)
     t->cr3         = vmm_get_kernel_pml4();
     t->mem_bytes   = KSTACK_SIZE;
     t->is_user     = 0;
+    t->priority    = 1;
+    t->dyn_prio    = 1;
     fpu_init_state(t->fx_state);
 
     int pid = (int)t->pid;
@@ -197,12 +203,14 @@ int sched_spawn_user_args(const char *name, uint64_t entry_rip, uint64_t user_rs
     }
     if (slot < 0) {
         irq_restore(flags);
+        serial_printf("[SCHED] WARN task table full spawning kernel task '%s'\n", name ? name : "kthread");
         return -1;
     }
 
     void *kstack = kmalloc(KSTACK_SIZE);
     if (!kstack) {
         irq_restore(flags);
+        serial_printf("[SCHED] OOM allocating kstack for '%s'\n", name ? name : "task");
         return -1;
     }
 
@@ -230,6 +238,8 @@ int sched_spawn_user_args(const char *name, uint64_t entry_rip, uint64_t user_rs
     t->heap_start  = 0x20000000ULL;
     t->heap_end    = 0x20000000ULL;
     t->is_user     = 1;
+    t->priority    = 1;
+    t->dyn_prio    = 1;
     fpu_init_state(t->fx_state);
 
     int pid = (int)t->pid;
@@ -261,13 +271,23 @@ uint64_t sched_schedule(InterruptFrame *frame)
     if (!g_on_idle && prev_task->state == TASK_RUNNING)
         prev_task->state = TASK_READY;
 
-    /* Round-robin pick next READY task */
+    /* Priority round-robin with aging to prevent starvation */
     int next_idx = -1;
+    uint8_t best_prio = 0;
     for (int step = 1; step <= MAX_TASKS; ++step) {
         int cand = (g_current_idx + step) % MAX_TASKS;
         if (g_tasks[cand].state == TASK_READY) {
-            next_idx = cand;
-            break;
+            if (g_tasks[cand].wait_ticks < 250u)
+                ++g_tasks[cand].wait_ticks;
+            /* Boost effective priority by +1 per 16 ticks waiting (cap at 3) */
+            uint8_t boost = g_tasks[cand].wait_ticks / 16u;
+            uint8_t eff = (uint8_t)(g_tasks[cand].priority + boost);
+            if (eff > 3u) eff = 3u;
+            g_tasks[cand].dyn_prio = eff;
+            if (next_idx < 0 || eff > best_prio) {
+                next_idx = cand;
+                best_prio = eff;
+            }
         }
     }
 
@@ -280,6 +300,8 @@ uint64_t sched_schedule(InterruptFrame *frame)
         g_on_idle = 0;
         next = &g_tasks[next_idx];
         next->state = TASK_RUNNING;
+        next->wait_ticks = 0;
+        next->dyn_prio = next->priority;
     }
     ++next->ticks_run;
 
@@ -311,7 +333,7 @@ void sched_yield(void)
 
 void sched_sleep_ms(uint64_t ms)
 {
-    if (!g_sched_active) {
+    if (!g_sched_active || g_on_idle) {
         timer_sleep_ms(ms);
         return;
     }
@@ -404,7 +426,28 @@ void sched_register_exit_hook(SchedExitHook hook)
 {
     if (!hook || g_exit_hook_count >= MAX_EXIT_HOOKS)
         return;
+    for (int i = 0; i < g_exit_hook_count; ++i) {
+        if (g_exit_hooks[i] == hook)
+            return;
+    }
     g_exit_hooks[g_exit_hook_count++] = hook;
+}
+
+int sched_set_priority(uint32_t pid, uint8_t priority)
+{
+    if (priority > 3u) priority = 3u;
+    uint64_t flags = irq_save();
+    int found = -1;
+    for (int i = 0; i < MAX_TASKS; ++i) {
+        if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].pid == pid) {
+            g_tasks[i].priority = priority;
+            g_tasks[i].dyn_prio = priority;
+            found = 0;
+            break;
+        }
+    }
+    irq_restore(flags);
+    return found;
 }
 
 void sched_set_mem(uint32_t pid, uint64_t mem_bytes)
@@ -421,7 +464,7 @@ void sched_set_mem(uint32_t pid, uint64_t mem_bytes)
 
 uint32_t sched_current_pid(void)
 {
-    return g_tasks[g_current_idx].pid;
+    return g_on_idle ? g_idle_task.pid : g_tasks[g_current_idx].pid;
 }
 
 Task *sched_current_task(void)

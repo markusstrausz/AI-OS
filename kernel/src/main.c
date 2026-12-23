@@ -19,6 +19,7 @@
 #include "drivers/timer.h"
 #include "drivers/xhci.h"
 #include "fs/fat32.h"
+#include "fs/usbvol.h"
 #include "fs/tar.h"
 #include "fs/vfs.h"
 #include "gui/gui.h"
@@ -27,6 +28,7 @@
 #include "mm/heap.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
+#include "net/stream.h"
 #include "net/net.h"
 #include "proc/elf.h"
 #include "proc/syscall.h"
@@ -170,11 +172,50 @@ static void klog(uint32_t fg, const char *fmt, ...)
     }
 }
 
+/* A disk that MariniOS formatted becomes /disk. Every other one belongs to another system
+ * (often Windows): it appears as /intern and stays write-protected. */
+static void mount_internal(const char *bus)
+{
+    if (fat32v_mount(0) != 0) return;
+    char lbl[16];
+    uint64_t kib = 0;
+    int ours = fat32_internal_is_ours();
+    fat32v_get_info(0, lbl, sizeof(lbl), &kib, 0, 0, 0);
+    if (ours) fat32_use_as_disk(0);
+    else (void)vfs_mkdir("/intern");
+    klog(0xFF4ADE80, "[FS  ] FAT32 on %s ('%s', %llu MiB) at %s\n", bus, lbl, (unsigned long long)(kib / 1024u),
+         ours ? "/disk" : "/intern, read-only");
+}
+
+/* The stick that the boot loader took the kernel from */
+static void find_boot_stick(void)
+{
+    if (!exec_file_request.response || !exec_file_request.response->executable_file) return;
+    const struct limine_file *f = exec_file_request.response->executable_file;
+    serial_printf("[BOOT] Loaded from media type %u, partition %u, disk id %x\n", f->media_type, f->partition_index, f->mbr_disk_id);
+    if (f->media_type != LIMINE_MEDIA_TYPE_GENERIC) return; /* CD or network */
+    int found = -1, many = 0;
+    for (int i = 0; i < XHCI_MAX_MSC; ++i) {
+        int dir = 0;
+        size_t size = 0;
+        if (!usbvol_mounted(i) || fat32v_stat(i + 1, "/boot/kernel.elf", &dir, &size) != 0 || size != f->size) continue;
+        /* Limine often reports 0 here; then the kernel file alone has to do */
+        if (f->mbr_disk_id && f->mbr_disk_id != fat32v_disk_id(i + 1)) continue;
+        if (found < 0) found = i;
+        ++many;
+    }
+    if (found < 0) return;
+    if (many > 1) serial_puts("[USB ] Several sticks look like the boot stick, taking the first\n");
+    fat32_set_boot_volume(found + 1);
+    serial_printf("[USB ] Started from the stick at %s\n", usbvol_path(found));
+}
+
 static void worker_hb_task(void *arg)
 {
     (void)arg;
     for (;;) {
         sched_sleep_ms(500);
+        stream_reap();
     }
 }
 
@@ -254,41 +295,29 @@ void kmain(void)
     }
 
     if (ahci_init() == 0) {
-        if (fat32_mount() == 0) {
-            char lbl[16];
-            uint64_t tot_kib = 0, part_lba = 0;
-            const char *pkind = "MBR";
-            fat32_get_info(lbl, sizeof(lbl), &tot_kib, 0, &pkind, &part_lba);
-            klog(0xFF4ADE80, "[FS  ] FAT32 (%s LBA %llu, %llu MiB, '%s') mounted at /disk\n",
-                 pkind, (unsigned long long)part_lba, (unsigned long long)(tot_kib / 1024ULL), lbl);
-        }
+        mount_internal("SATA");
         int restored = ahci_vfs_load();
         klog(0xFF4ADE80, "[DISK] SATA AHCI '%s' (%llu MiB) | Restored %d file(s)\n",
              ahci_model(), (unsigned long long)((ahci_sector_count() * 512ULL) / (1024ULL * 1024ULL)),
              restored > 0 ? restored : 0);
     }
     if (nvme_init() == 0) {
-        if (!fat32_is_mounted() && fat32_mount() == 0) {
-            char lbl[16];
-            uint64_t tot_kib = 0, part_lba = 0;
-            const char *pkind = "MBR";
-            fat32_get_info(lbl, sizeof(lbl), &tot_kib, 0, &pkind, &part_lba);
-            klog(0xFF4ADE80, "[FS  ] FAT32 via NVMe (%s LBA %llu, %llu MiB, '%s') mounted at /disk\n",
-                 pkind, (unsigned long long)part_lba, (unsigned long long)(tot_kib / 1024ULL), lbl);
-        } else {
-            klog(0xFF4ADE80, "[NVME] %s (%llu MiB) ready\n",
-                 nvme_model(), (unsigned long long)((nvme_sector_count() * 512ULL) / (1024ULL * 1024ULL)));
-        }
+        if (!ahci_is_ready()) mount_internal("NVMe");
+        klog(0xFF4ADE80, "[NVME] %s (%llu MiB) ready\n",
+             nvme_model(), (unsigned long long)((nvme_sector_count() * 512ULL) / (1024ULL * 1024ULL)));
     }
     if (xhci_init() == 0) {
         klog(0xFF4ADE80, "[USB ] xHCI USB 3.0 ready (%d HID device(s))\n", xhci_hid_device_count());
-        if (xhci_msc_is_ready() && !fat32_is_mounted() && fat32_mount() == 0) {
-            char lbl[16];
-            uint64_t tot_kib = 0, part_lba = 0;
-            const char *pkind = "MBR";
-            fat32_get_info(lbl, sizeof(lbl), &tot_kib, 0, &pkind, &part_lba);
-            klog(0xFF4ADE80, "[FS  ] FAT32 via USB (%s LBA %llu, %llu MiB, '%s') mounted at /disk\n",
-                 pkind, (unsigned long long)part_lba, (unsigned long long)(tot_kib / 1024ULL), lbl);
+        char umsg[160];
+        while (usbvol_poll(umsg, sizeof(umsg)))
+            klog(0xFF4ADE80, "[USB ] %s\n", umsg);
+        find_boot_stick();
+        /* No built-in disk of our own: a stick present at start also serves as /disk (settings,
+         * downloads), first of all the one MariniOS was started from */
+        if (fat32_disk_volume() == FAT32_NONE) {
+            if (fat32_boot_volume() > 0) fat32_use_as_disk(fat32_boot_volume());
+            else for (int i = 0; i < XHCI_MAX_MSC; ++i)
+                if (usbvol_mounted(i)) { fat32_use_as_disk(i + 1); break; }
         }
     }
     if (audio_init() == 0) {
@@ -296,6 +325,7 @@ void kmain(void)
     }
 
     sched_init();
+    stream_init();
 
     int hb_pid = sched_spawn_kernel("worker_hb", worker_hb_task, NULL);
     klog(0xFF4ADE80, "[SYS ] VFS + Syscalls (%s + int 0x80) + Preemptive Scheduler ready (worker PID %d)\n",

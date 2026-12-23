@@ -1,25 +1,11 @@
 #include "fs/fat32.h"
+
+#include "fs/diskguard.h"
 #include "drivers/ahci.h"
 #include "drivers/nvme.h"
 #include "drivers/xhci.h"
 #include "drivers/serial.h"
 
-static int blk_ready(void) { return ahci_is_ready() || nvme_is_ready() || xhci_msc_is_ready(); }
-static uint64_t blk_sectors(void) {
-    if (ahci_is_ready()) return ahci_sector_count();
-    if (nvme_is_ready()) return nvme_sector_count();
-    return xhci_msc_sector_count();
-}
-static int blk_read(uint64_t lba, uint32_t cnt, void *buf) {
-    if (ahci_is_ready()) return ahci_read_sectors(lba, cnt, buf);
-    if (nvme_is_ready()) return nvme_read_sectors(lba, cnt, buf);
-    return xhci_msc_read_sectors(lba, cnt, buf);
-}
-static int blk_write(uint64_t lba, uint32_t cnt, const void *buf) {
-    if (ahci_is_ready()) return ahci_write_sectors(lba, cnt, buf);
-    if (nvme_is_ready()) return nvme_write_sectors(lba, cnt, buf);
-    return xhci_msc_write_sectors(lba, cnt, buf);
-}
 #include "lib/kstring.h"
 #include "lib/sync.h"
 #include "mm/heap.h"
@@ -143,20 +129,109 @@ typedef struct {
     uint64_t data_start_lba;
     uint32_t total_clusters;
     uint32_t alloc_hint;
+    int      fsinfo_done;
+    int      ours;           /* formatted by MariniOS */
+    int      esp;            /* start partition of a computer (EFI) */
 } Fat32Vol;
 
-static Fat32Vol g_vol;
+/* Volume 0 is the built-in disk (SATA or NVMe), 1.. are USB sticks. Everything
+ * below works on *V, which is chosen by lock_vol() while g_fat_lock is held. */
+static Fat32Vol  g_vols[FAT32_VOLS];
+static Fat32Vol *V  = &g_vols[0];
+static int       g_vi = 0;
+static int       g_disk_vol = FAT32_NONE; /* volume that /disk stands for */
+static int       g_boot_vol = -1;
+static volatile uint32_t g_change = 1;    /* counts changes, for cached listings */
+#define g_vol (*V)
 static Spinlock g_fat_lock = {0};
 
-#define SEC_CACHE_SZ 16
+#define SEC_CACHE_SZ 64
 typedef struct {
     int      valid;
+    int      dirty;
+    int      vol;
     uint64_t lba;
     uint32_t age;
     uint8_t  data[512];
 } SecCacheEnt;
 static SecCacheEnt g_sec_cache[SEC_CACHE_SZ];
 static uint32_t g_sec_age = 1;
+
+/* ---- block devices ---- */
+static int blk_ready(void)
+{
+    if (g_vi == FAT32_NONE) return 0;
+    if (g_vi > 0) return xhci_msc_ready(g_vi - 1);
+    return ahci_is_ready() || nvme_is_ready();
+}
+static uint64_t blk_sectors(void)
+{
+    if (g_vi == FAT32_NONE) return 0;
+    if (g_vi > 0) return xhci_msc_sectors(g_vi - 1);
+    return ahci_is_ready() ? ahci_sector_count() : nvme_sector_count();
+}
+static int blk_read(uint64_t lba, uint32_t cnt, void *buf)
+{
+    if (g_vi == FAT32_NONE) return -1;
+    if (g_vi > 0) return xhci_msc_read(g_vi - 1, lba, cnt, buf);
+    return ahci_is_ready() ? ahci_read_sectors(lba, cnt, buf) : nvme_read_sectors(lba, cnt, buf);
+}
+static int blk_write(uint64_t lba, uint32_t cnt, const void *buf)
+{
+    if (g_vi == FAT32_NONE) return -1;
+    if (g_vi > 0) return xhci_msc_write(g_vi - 1, lba, cnt, buf);
+    return ahci_is_ready() ? ahci_write_sectors(lba, cnt, buf) : nvme_write_sectors(lba, cnt, buf);
+}
+
+/* May the current volume be changed? Asked before anything is touched, even in the cache. */
+static int may_write(void)
+{
+    if (!g_vol.mounted || !blk_ready()) return 0;
+    if (g_vi != 0 || diskguard_is_open()) return 1;
+    diskguard_note_refused();
+    return 0;
+}
+
+static uint64_t lock_vol(int vol)
+{
+    uint64_t f = spinlock_acquire(&g_fat_lock);
+    g_vi = (vol >= 0 && vol < FAT32_VOLS) ? vol : 0;
+    V = &g_vols[g_vi];
+    return f;
+}
+
+/* Write changed table sectors of the current volume back, neighbours together. */
+static int cache_flush(void)
+{
+    static uint8_t run[8 * 512];
+    int rc = 0;
+    for (;;) {
+        int lo = -1;
+        for (int i = 0; i < SEC_CACHE_SZ; ++i)
+            if (g_sec_cache[i].valid && g_sec_cache[i].dirty && g_sec_cache[i].vol == g_vi &&
+                (lo < 0 || g_sec_cache[i].lba < g_sec_cache[lo].lba)) lo = i;
+        if (lo < 0) return rc;
+        uint64_t base = g_sec_cache[lo].lba;
+        uint32_t n = 0;
+        while (n < 8) {
+            int hit = -1;
+            for (int i = 0; i < SEC_CACHE_SZ; ++i)
+                if (g_sec_cache[i].valid && g_sec_cache[i].dirty && g_sec_cache[i].vol == g_vi &&
+                    g_sec_cache[i].lba == base + n) { hit = i; break; }
+            if (hit < 0) break;
+            kmemcpy(run + n * 512u, g_sec_cache[hit].data, 512);
+            g_sec_cache[hit].dirty = 0;
+            ++n;
+        }
+        if (blk_write(base, n, run) != 0) rc = -1;
+    }
+}
+
+static void cache_drop(void)
+{
+    for (int i = 0; i < SEC_CACHE_SZ; ++i)
+        if (g_sec_cache[i].vol == g_vi) g_sec_cache[i].valid = g_sec_cache[i].dirty = 0;
+}
 
 static int ascii_icmp(const char *a, const char *b)
 {
@@ -170,45 +245,56 @@ static int ascii_icmp(const char *a, const char *b)
     return (int)(unsigned char)*a - (int)(unsigned char)*b;
 }
 
-static uint32_t cluster_to_lba(uint32_t cluster)
+static uint64_t cluster_to_lba(uint32_t cluster)
 {
-    return (uint32_t)(g_vol.data_start_lba + (uint64_t)(cluster - 2u) * g_vol.spc);
+    return g_vol.data_start_lba + (uint64_t)(cluster - 2u) * g_vol.spc;
+}
+
+static SecCacheEnt *cache_slot(uint64_t lba, int *hit)
+{
+    int vic = 0;
+    for (int i = 0; i < SEC_CACHE_SZ; ++i) {
+        if (g_sec_cache[i].valid && g_sec_cache[i].vol == g_vi && g_sec_cache[i].lba == lba) {
+            *hit = 1;
+            g_sec_cache[i].age = g_sec_age++;
+            return &g_sec_cache[i];
+        }
+        if (!g_sec_cache[i].valid) g_sec_cache[i].age = 0;
+        if (g_sec_cache[i].age < g_sec_cache[vic].age) vic = i;
+    }
+    *hit = 0;
+    if (g_sec_cache[vic].valid && g_sec_cache[vic].dirty) {
+        if (g_sec_cache[vic].vol == g_vi) {
+            if (cache_flush() != 0) return 0;
+        } else {
+            g_sec_cache[vic].dirty = 0; /* every call flushes its volume before it unlocks */
+        }
+    }
+    g_sec_cache[vic].valid = 0;
+    return &g_sec_cache[vic];
 }
 
 static int read_sec(uint64_t lba, void *buf)
 {
-    for (int i = 0; i < SEC_CACHE_SZ; ++i) {
-        if (g_sec_cache[i].valid && g_sec_cache[i].lba == lba) {
-            g_sec_cache[i].age = g_sec_age++;
-            kmemcpy(buf, g_sec_cache[i].data, 512);
-            return 0;
-        }
+    int hit;
+    SecCacheEnt *e = cache_slot(lba, &hit);
+    if (!e) return -1;
+    if (!hit) {
+        if (blk_read(lba, 1, e->data) != 0) return -1;
+        e->valid = 1; e->dirty = 0; e->vol = g_vi; e->lba = lba; e->age = g_sec_age++;
     }
-    if (blk_read(lba, 1, buf) != 0)
-        return -1;
-    int vic = 0;
-    for (int i = 0; i < SEC_CACHE_SZ; ++i) {
-        if (!g_sec_cache[i].valid) { vic = i; break; }
-        if (g_sec_cache[i].age < g_sec_cache[vic].age) vic = i;
-    }
-    g_sec_cache[vic].valid = 1;
-    g_sec_cache[vic].lba   = lba;
-    g_sec_cache[vic].age   = g_sec_age++;
-    kmemcpy(g_sec_cache[vic].data, buf, 512);
+    kmemcpy(buf, e->data, 512);
     return 0;
 }
 
+/* Kept in memory until cache_flush(), which every writing call does before it returns. */
 static int write_sec(uint64_t lba, const void *buf)
 {
-    if (blk_write(lba, 1, buf) != 0)
-        return -1;
-    for (int i = 0; i < SEC_CACHE_SZ; ++i) {
-        if (g_sec_cache[i].valid && g_sec_cache[i].lba == lba) {
-            kmemcpy(g_sec_cache[i].data, buf, 512);
-            g_sec_cache[i].age = g_sec_age++;
-            return 0;
-        }
-    }
+    int hit;
+    SecCacheEnt *e = cache_slot(lba, &hit);
+    if (!e) return -1;
+    kmemcpy(e->data, buf, 512);
+    e->valid = 1; e->dirty = 1; e->vol = g_vi; e->lba = lba; e->age = g_sec_age++;
     return 0;
 }
 
@@ -221,8 +307,11 @@ static int read_cluster(uint32_t cluster, uint8_t *buf)
     uint32_t off = 0;
     while (rem > 0) {
         uint32_t chunk = (rem > 128) ? 128 : rem;
-        if (blk_read(lba + off, chunk, buf + off * 512u) != 0)
+        if (blk_read(lba + off, chunk, buf + off * 512u) != 0) {
+            serial_printf("[FAT32] read_cluster(%u) failed at lba=%llu\n",
+                          cluster, (unsigned long long)(lba + off));
             return -1;
+        }
         off += chunk;
         rem -= chunk;
     }
@@ -238,8 +327,11 @@ static int write_cluster(uint32_t cluster, const uint8_t *buf)
     uint32_t off = 0;
     while (rem > 0) {
         uint32_t chunk = (rem > 128) ? 128 : rem;
-        if (blk_write(lba + off, chunk, buf + off * 512u) != 0)
+        if (blk_write(lba + off, chunk, buf + off * 512u) != 0) {
+            serial_printf("[FAT32] write_cluster(%u) failed at lba=%llu\n",
+                          cluster, (unsigned long long)(lba + off));
             return -1;
+        }
         off += chunk;
         rem -= chunk;
     }
@@ -284,7 +376,7 @@ static int fat_set(uint32_t cluster, uint32_t val)
     return 0;
 }
 
-static uint32_t fat_alloc_cluster(uint32_t prev_cluster)
+static uint32_t fat_alloc_cluster(uint32_t prev_cluster, int zero)
 {
     uint32_t max_c = g_vol.total_clusters + 2u;
     uint32_t start = (g_vol.alloc_hint >= 2u && g_vol.alloc_hint < max_c) ? g_vol.alloc_hint : 2u;
@@ -310,16 +402,23 @@ static uint32_t fat_alloc_cluster(uint32_t prev_cluster)
                 if (fat_set(c, FAT32_EOC_MARK) != 0)
                     return 0;
                 if (prev_cluster >= 2) {
-                    if (fat_set(prev_cluster, c) != 0)
+                    if (fat_set(prev_cluster, c) != 0) {
+                        serial_printf("[FAT32] fat_alloc_cluster: link %u->%u failed, rolling back\n",
+                                      prev_cluster, c);
+                        (void)fat_set(c, 0);
                         return 0;
+                    }
                 }
                 g_vol.alloc_hint = c + 1;
-                /* Zero out newly allocated cluster */
+                if (!zero) return c; /* file data: the caller fills it */
                 size_t cl_sz = (size_t)g_vol.spc * 512u;
                 uint8_t *z = (uint8_t *)kcalloc(1, cl_sz);
-                if (z) {
-                    write_cluster(c, z);
-                    kfree(z);
+                int zrc = z ? write_cluster(c, z) : -1;
+                if (z) kfree(z);
+                if (zrc != 0) {
+                    (void)fat_set(c, 0);
+                    if (prev_cluster >= 2) (void)fat_set(prev_cluster, FAT32_EOC_MARK);
+                    return 0;
                 }
                 return c;
             }
@@ -337,6 +436,10 @@ static void fat_free_chain(uint32_t first_cluster)
         fat_set(c, 0);
         if (c < g_vol.alloc_hint)
             g_vol.alloc_hint = c;
+        if (next == c) {
+            serial_printf("[FAT32] WARN self-loop detected in chain at cluster %u\n", c);
+            break;
+        }
         c = next;
         ++guard;
     }
@@ -350,49 +453,84 @@ static uint8_t lfn_checksum(const char short11[11])
     return s;
 }
 
+/* One character of a short name (code page 850) as UTF-8 */
+static size_t oem_char(char c, char *out)
+{
+    static const uint8_t map[7][2] = { {0x81,0xBC}, {0x84,0xA4}, {0x94,0xB6}, {0x8E,0x84}, {0x99,0x96}, {0x9A,0x9C}, {0xE1,0x9F} };
+    if (c >= 'A' && c <= 'Z') c += 32;
+    if ((uint8_t)c < 0x80) { out[0] = c; return 1; }
+    for (int i = 0; i < 7; ++i)
+        if (map[i][0] == (uint8_t)c) { out[0] = (char)0xC3; out[1] = (char)map[i][1]; return 2; }
+    out[0] = '_';
+    return 1;
+}
+
 static void decode_83_name(const char short11[11], char *out, size_t cap)
 {
     size_t pos = 0;
     int last_base = 7;
     while (last_base >= 0 && short11[last_base] == ' ') --last_base;
-    for (int i = 0; i <= last_base && pos + 1 < cap; ++i) {
-        char ch = short11[i];
-        if (ch >= 'A' && ch <= 'Z') ch += 32;
-        out[pos++] = ch;
-    }
+    for (int i = 0; i <= last_base && pos + 2 < cap; ++i)
+        pos += oem_char(short11[i], out + pos);
     int last_ext = 10;
     while (last_ext >= 8 && short11[last_ext] == ' ') --last_ext;
     if (last_ext >= 8 && pos + 1 < cap) {
         out[pos++] = '.';
-        for (int i = 8; i <= last_ext && pos + 1 < cap; ++i) {
-            char ch = short11[i];
-            if (ch >= 'A' && ch <= 'Z') ch += 32;
-            out[pos++] = ch;
-        }
+        for (int i = 8; i <= last_ext && pos + 2 < cap; ++i)
+            pos += oem_char(short11[i], out + pos);
     }
     out[pos] = '\0';
 }
 
-static void append_lfn_part(const FatLfnEnt *lfn, char *lfn_buf)
+#define LFN_CHARS 260
+
+static void append_lfn_part(const FatLfnEnt *lfn, uint16_t *lfn_buf)
 {
     int seq = lfn->ord & 0x1F;
     if (seq < 1 || seq > 20)
         return;
-    int base = (seq - 1) * 13;
-    uint16_t chars[13];
-    for (int i = 0; i < 5; ++i)  chars[i]      = lfn->name1[i];
-    for (int i = 0; i < 6; ++i)  chars[5 + i]  = lfn->name2[i];
-    for (int i = 0; i < 2; ++i)  chars[11 + i] = lfn->name3[i];
-    for (int i = 0; i < 13; ++i) {
-        int idx = base + i;
-        if (idx >= FAT32_MAX_NAME - 1) break;
-        uint16_t uc = chars[i];
-        if (uc == 0x0000 || uc == 0xFFFF) {
-            if (uc == 0x0000) lfn_buf[idx] = '\0';
-            break;
-        }
-        lfn_buf[idx] = (uc < 128) ? (char)uc : '?';
+    uint16_t *d = lfn_buf + (seq - 1) * 13;
+    for (int i = 0; i < 5; ++i)  d[i]      = lfn->name1[i];
+    for (int i = 0; i < 6; ++i)  d[5 + i]  = lfn->name2[i];
+    for (int i = 0; i < 2; ++i)  d[11 + i] = lfn->name3[i];
+}
+
+static void ucs_to_utf8(const uint16_t *u, char *out, size_t cap)
+{
+    size_t n = 0;
+    for (int i = 0; i < LFN_CHARS && u[i] && u[i] != 0xFFFF; ++i) {
+        uint32_t c = u[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 1 < LFN_CHARS && u[i + 1] >= 0xDC00 && u[i + 1] < 0xE000)
+            c = 0x10000u + ((c - 0xD800u) << 10) + (u[++i] - 0xDC00u);
+        if (n + 5 > cap) break;
+        if (c < 0x80) out[n++] = (char)c;
+        else if (c < 0x800) { out[n++] = (char)(0xC0 | (c >> 6)); out[n++] = (char)(0x80 | (c & 63)); }
+        else if (c < 0x10000) { out[n++] = (char)(0xE0 | (c >> 12)); out[n++] = (char)(0x80 | ((c >> 6) & 63)); out[n++] = (char)(0x80 | (c & 63)); }
+        else { out[n++] = (char)(0xF0 | (c >> 18)); out[n++] = (char)(0x80 | ((c >> 12) & 63)); out[n++] = (char)(0x80 | ((c >> 6) & 63)); out[n++] = (char)(0x80 | (c & 63)); }
     }
+    out[n] = '\0';
+}
+
+/* Returns the number of UTF-16 units, or -1 if FAT does not allow the name. */
+static int utf8_to_ucs(const char *s, uint16_t *u, int cap)
+{
+    int n = 0;
+    for (const uint8_t *p = (const uint8_t *)s; *p; ) {
+        uint32_t c = *p++;
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        if (more) c &= 0x3Fu >> more;
+        while (more-- > 0) {
+            if ((*p & 0xC0) != 0x80) return -1;
+            c = (c << 6) | (*p++ & 0x3F);
+        }
+        if (c < 32 || c == '"' || c == '*' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '\\' || c == '|')
+            return -1;
+        if (n + 2 > cap) return -1;
+        if (c >= 0x10000) { c -= 0x10000; u[n++] = (uint16_t)(0xD800 | (c >> 10)); u[n++] = (uint16_t)(0xDC00 | (c & 0x3FF)); }
+        else u[n++] = (uint16_t)c;
+    }
+    if (n == 0 || u[n - 1] == '.' || u[n - 1] == ' ') return -1;
+    return n;
 }
 
 typedef struct {
@@ -411,7 +549,7 @@ static int find_in_dir(uint32_t dir_cluster, const char *target_name,
     uint8_t *cl_buf = (uint8_t *)kmalloc(cl_sz);
     if (!cl_buf) return -1;
 
-    char lfn_buf[FAT32_MAX_NAME];
+    uint16_t lfn_buf[LFN_CHARS];
     uint8_t lfn_chk = 0;
     int lfn_valid = 0;
     kmemset(lfn_buf, 0, sizeof(lfn_buf));
@@ -459,8 +597,8 @@ static int find_in_dir(uint32_t dir_cluster, const char *target_name,
             }
 
             char name[FAT32_MAX_NAME];
-            if (lfn_valid && lfn_chk == lfn_checksum(e->name) && lfn_buf[0] != '\0') {
-                kstrncpy(name, lfn_buf, sizeof(name));
+            if (lfn_valid && lfn_chk == lfn_checksum(e->name) && lfn_buf[0] != 0) {
+                ucs_to_utf8(lfn_buf, name, sizeof(name));
             } else {
                 decode_83_name(e->name, name, sizeof(name));
             }
@@ -487,7 +625,12 @@ static int find_in_dir(uint32_t dir_cluster, const char *target_name,
                 return 0;
             }
         }
-        c = fat_get(c);
+        uint32_t next = fat_get(c);
+        if (next == c) {
+            serial_printf("[FAT32] WARN directory cluster loop at cluster %u\n", c);
+            break;
+        }
+        c = next;
         ++guard;
     }
 
@@ -571,6 +714,29 @@ static int is_valid_83_char(char c)
     return 0;
 }
 
+static int short_in_use(uint32_t dir_cluster, const char short11[11])
+{
+    size_t cl_sz = (size_t)g_vol.spc * 512u;
+    uint8_t *buf = (uint8_t *)kmalloc(cl_sz);
+    if (!buf) return 0;
+    int used = 0, end = 0;
+    uint32_t c = dir_cluster;
+    for (uint32_t guard = 0; guard < 4096 && !used && !end && c >= 2 && c < FAT32_EOC; ++guard) {
+        if (read_cluster(c, buf) != 0) break;
+        const FatDirEnt *e = (const FatDirEnt *)buf;
+        for (uint32_t i = 0; i < cl_sz / sizeof(FatDirEnt); ++i) {
+            if (e[i].name[0] == 0) { end = 1; break; }
+            if ((uint8_t)e[i].name[0] == 0xE5 || e[i].attr == ATTR_LFN || (e[i].attr & ATTR_VOLUME_ID)) continue;
+            int k = 0;
+            while (k < 11 && e[i].name[k] == short11[k]) ++k;
+            if (k == 11) { used = 1; break; }
+        }
+        c = fat_get(c);
+    }
+    kfree(buf);
+    return used;
+}
+
 static void make_short_83(uint32_t dir_cluster, const char *name, char short11[11], int *needs_lfn)
 {
     char base[128], ext[32];
@@ -613,55 +779,41 @@ static void make_short_83(uint32_t dir_cluster, const char *name, char short11[1
     }
 
     *needs_lfn = !simple;
-    if (simple) {
-        kmemcpy(short11, b8, 8);
-        kmemcpy(short11 + 8, e3, 3);
-        return;
-    }
-
-    /* Check collisions for ~N suffix */
-    Fat32DirItem existing[64];
-    int ecnt = 0;
-    find_in_dir(dir_cluster, 0, existing, 64, &ecnt, 0);
-
-    for (int idx = 1; idx < 999; ++idx) {
-        char cand[11];
-        kmemcpy(cand, b8, 8);
-        kmemcpy(cand + 8, e3, 3);
-        char sfx[8];
-        ksnprintf(sfx, sizeof(sfx), "~%d", idx);
-        int slen = (int)kstrlen(sfx);
-        int pos = (bi < 8 - slen) ? bi : (8 - slen);
-        if (pos < 1) pos = 1;
-        for (int k = 0; k < slen && pos + k < 8; ++k)
-            cand[pos + k] = sfx[k];
-
-        char dec[FAT32_MAX_NAME];
-        decode_83_name(cand, dec, sizeof(dec));
-        int clash = 0;
-        for (int k = 0; k < ecnt; ++k) {
-            if (ascii_icmp(existing[k].name, dec) == 0) {
-                clash = 1;
-                break;
-            }
-        }
-        if (!clash) {
-            kmemcpy(short11, cand, 11);
-            return;
-        }
-    }
     kmemcpy(short11, b8, 8);
     kmemcpy(short11 + 8, e3, 3);
+    if (simple && !short_in_use(dir_cluster, short11))
+        return;
+
+    /* NAME~1.TXT; after a few hits with a checksum like Windows does it: NA1B2C~1.TXT */
+    *needs_lfn = 1;
+    if (bi == 0) b8[bi++] = '_';
+    uint32_t h = 0;
+    for (const char *p = name; *p; ++p) h = h * 31u + (uint8_t)*p;
+    for (int idx = 1; idx < 4000; ++idx, ++h) {
+        char sfx[8];
+        int keep = 6;
+        if (idx <= 4) ksnprintf(sfx, sizeof(sfx), "~%d", idx);
+        else { ksnprintf(sfx, sizeof(sfx), "%04X~1", (unsigned)(h & 0xFFFFu)); keep = 2; }
+        int pos = (bi < keep) ? bi : keep;
+        kmemset(short11, ' ', 8);
+        kmemcpy(short11, b8, (size_t)pos);
+        for (int k = 0; sfx[k] && pos + k < 8; ++k)
+            short11[pos + k] = sfx[k];
+        if (!short_in_use(dir_cluster, short11))
+            return;
+    }
 }
 
 static int insert_dir_entry(uint32_t dir_cluster, const char *name, uint8_t attr,
                             uint32_t first_cluster, uint32_t size)
 {
     char short11[11];
+    uint16_t uname[LFN_CHARS];
+    int name_len = utf8_to_ucs(name, uname, 255);
+    if (name_len < 0) return -1;
     int needs_lfn = 0;
     make_short_83(dir_cluster, name, short11, &needs_lfn);
 
-    int name_len = (int)kstrlen(name);
     int n_lfn = needs_lfn ? ((name_len + 12) / 13) : 0;
     int needed_slots = n_lfn + 1;
 
@@ -679,7 +831,7 @@ static int insert_dir_entry(uint32_t dir_cluster, const char *name, uint8_t attr
 
     for (uint32_t guard = 0; guard < 2048; ++guard) {
         if (c < 2 || c >= FAT32_EOC) {
-            c = fat_alloc_cluster(prev_c);
+            c = fat_alloc_cluster(prev_c, 1);
             if (!c) {
                 kfree(cl_buf);
                 return -1;
@@ -737,7 +889,7 @@ static int insert_dir_entry(uint32_t dir_cluster, const char *name, uint8_t attr
         uint16_t chars[13];
         for (int k = 0; k < 13; ++k) {
             int pos = base + k;
-            if (pos < name_len) chars[k] = (uint8_t)name[pos];
+            if (pos < name_len) chars[k] = uname[pos];
             else if (pos == name_len) chars[k] = 0x0000;
             else chars[k] = 0xFFFF;
         }
@@ -806,6 +958,8 @@ static int try_mount_partition(uint64_t start_lba, uint64_t part_sectors, const 
     g_vol.data_start_lba   = data_lba;
     g_vol.total_clusters   = total_clusters;
     g_vol.alloc_hint       = 3;
+    g_vol.ours             = kstrncmp(bpb->oem, "AIOSFAT ", 8) == 0;
+    if (g_vi == 0 && g_vol.ours) diskguard_open(start_lba, part_sectors); /* all other built-in disks stay locked */
 
     serial_printf("[FAT32] Mounted %s partition at LBA %llu (%llu MiB, spc=%u, clusters=%u, label='%s')\n",
                   g_vol.part_kind,
@@ -817,9 +971,18 @@ static int try_mount_partition(uint64_t start_lba, uint64_t part_sectors, const 
     return 0;
 }
 
-int fat32_mount(void)
+static int is_esp_guid(const uint8_t *g)
 {
+    static const uint8_t esp[16] = { 0x28,0x73,0x2A,0xC1, 0x1F,0xF8, 0xD2,0x11, 0xBA,0x4B, 0x00,0xA0,0xC9,0x3E,0xC9,0x3B };
+    for (int i = 0; i < 16; ++i) if (g[i] != esp[i]) return 0;
+    return 1;
+}
+
+static int mount_locked(void)
+{
+    cache_drop();
     kmemset(&g_vol, 0, sizeof(g_vol));
+    if (g_vi == 0) diskguard_close();
     if (!blk_ready() || blk_sectors() < 2048)
         return -1;
 
@@ -831,7 +994,8 @@ int fat32_mount(void)
         const MbrPartEntry *parts = (const MbrPartEntry *)(sec0 + 446);
 
         /* 1. Check for GPT Protective MBR (type 0xEE) */
-        for (int i = 0; i < 4; ++i) {
+        for (int k = 0; k < 8; ++k) { /* the start partition of the computer only if there is no other */
+            int i = k & 3, want_esp = k >= 4;
             if (parts[i].part_type == 0xEE) {
                 uint8_t gpt_hdr_sec[512];
                 if (read_sec(1, gpt_hdr_sec) == 0) {
@@ -847,9 +1011,11 @@ int fat32_mount(void)
                             uint64_t lba = gh->part_entry_lba + (p / ents_per_sec);
                             if (read_sec(lba, ent_sec) != 0) break;
                             const GptPartEntry *ge = (const GptPartEntry *)(ent_sec + (p % ents_per_sec) * gh->part_entry_size);
-                            if (ge->first_lba > 0 && ge->last_lba > ge->first_lba) {
-                                if (try_mount_partition(ge->first_lba, ge->last_lba - ge->first_lba + 1, "GPT") == 0)
+                            if (ge->first_lba > 0 && ge->last_lba > ge->first_lba && is_esp_guid(ge->type_guid) == want_esp) {
+                                if (try_mount_partition(ge->first_lba, ge->last_lba - ge->first_lba + 1, "GPT") == 0) {
+                                    g_vol.esp = want_esp;
                                     return 0;
+                                }
                             }
                         }
                     }
@@ -864,8 +1030,10 @@ int fat32_mount(void)
                     continue;
                 int is_fat32_type = (parts[i].part_type == 0x0B || parts[i].part_type == 0x0C);
                 if (pass == 0 && !is_fat32_type) continue;
-                if (try_mount_partition(parts[i].start_lba, parts[i].sector_count, "MBR") == 0)
+                if (try_mount_partition(parts[i].start_lba, parts[i].sector_count, "MBR") == 0) {
+                    g_vol.esp = parts[i].part_type == 0xEF;
                     return 0;
+                }
             }
         }
 
@@ -874,19 +1042,187 @@ int fat32_mount(void)
             return 0;
     }
 
-    serial_puts("[FAT32] No FAT32 partition found on AHCI SATA disk\n");
+    serial_printf("[FAT32] No FAT32 partition found on volume %d\n", g_vi);
     return -1;
 }
 
-int fat32_is_mounted(void)
+int fat32v_mount(int vol)
 {
-    return g_vol.mounted;
+    uint64_t f = lock_vol(vol);
+    int rc = mount_locked();
+    g_change++;
+    spinlock_release(&g_fat_lock, f);
+    return rc;
 }
 
-int fat32_format_disk(const char *label)
+/* Why a stick could not be mounted, as text for the user */
+const char *fat32v_other_fs(int vol)
 {
-    if (!blk_ready())
-        return -1;
+    const char *kind = "";
+    uint8_t sec[512];
+    uint64_t f = lock_vol(vol);
+    if (blk_ready() && read_sec(0, sec) == 0) {
+        uint64_t lba = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (i > 0) {
+                if (read_sec(0, sec) != 0) break;
+                const MbrPartEntry *pe = (const MbrPartEntry *)(sec + 446) + (i - 1);
+                lba = pe->start_lba;
+                if (pe->part_type == 0xEE) lba = 2048; /* usual first partition with GPT */
+                if (pe->part_type == 0 || lba == 0 || read_sec(lba, sec) != 0) continue;
+            }
+            if (kstrncmp((const char *)sec + 3, "EXFAT   ", 8) == 0) { kind = "exFAT"; break; }
+            if (kstrncmp((const char *)sec + 3, "NTFS    ", 8) == 0) { kind = "NTFS"; break; }
+            if (kstrncmp((const char *)sec + 54, "FAT1", 4) == 0) { kind = "FAT16"; break; }
+        }
+    }
+    spinlock_release(&g_fat_lock, f);
+    return kind;
+}
+
+int fat32v_unmount(int vol)
+{
+    uint64_t f = lock_vol(vol);
+    int rc = cache_flush();
+    cache_drop();
+    kmemset(&g_vol, 0, sizeof(g_vol));
+    g_change++;
+    spinlock_release(&g_fat_lock, f);
+    return rc;
+}
+
+int      fat32v_is_mounted(int vol) { return vol >= 0 && vol < FAT32_VOLS && g_vols[vol].mounted; }
+int      fat32_mount(void)          { return fat32v_mount(g_disk_vol); }
+int      fat32_is_mounted(void)     { return g_vols[g_disk_vol].mounted; }
+void     fat32_use_as_disk(int vol) { g_disk_vol = vol; }
+int      fat32_disk_volume(void)    { return g_disk_vol; }
+uint32_t fat32_change_count(void)   { return g_change; }
+
+int fat32v_writable(int vol)
+{
+    return fat32v_is_mounted(vol) && (vol != 0 || diskguard_is_open());
+}
+
+uint32_t fat32v_disk_id(int vol)
+{
+    uint8_t sec[512];
+    uint32_t id = 0;
+    uint64_t f = lock_vol(vol);
+    if (blk_ready() && read_sec(0, sec) == 0) kmemcpy(&id, sec + 440, 4);
+    spinlock_release(&g_fat_lock, f);
+    return id;
+}
+
+void fat32_set_boot_volume(int vol) { g_boot_vol = vol; }
+int  fat32_boot_volume(void)        { return g_boot_vol; }
+int  fat32_internal_is_ours(void)   { return g_vols[0].mounted && g_vols[0].ours; }
+
+int  fat32_internal_is_foreign_boot(void) { return g_vols[0].mounted && g_vols[0].esp && !g_vols[0].ours; }
+
+int fat32_internal_unlock(void)
+{
+    if (!g_vols[0].mounted) return -1;
+    if (fat32_internal_is_foreign_boot()) return -2;
+    diskguard_open(g_vols[0].part_lba, g_vols[0].part_sectors);
+    return 0;
+}
+
+void fat32_internal_lock(void)
+{
+    uint64_t f = lock_vol(0); /* not in the middle of a write */
+    diskguard_close();
+    spinlock_release(&g_fat_lock, f);
+}
+
+/* What lies in a partition, by its first sectors */
+static const char *part_content(uint64_t lba)
+{
+    uint8_t s[512];
+    if (read_sec(lba, s) != 0) return "nicht lesbar";
+    if (kstrncmp((const char *)s + 3, "NTFS    ", 8) == 0) return "NTFS (Windows)";
+    if (kstrncmp((const char *)s + 3, "-FVE-FS-", 8) == 0) return "BitLocker (Windows, verschlüsselt)";
+    if (kstrncmp((const char *)s + 3, "EXFAT   ", 8) == 0) return "exFAT";
+    if (kstrncmp((const char *)s + 3, "AIOSFAT ", 8) == 0) return "FAT32 (MariniOS)";
+    if (kstrncmp((const char *)s + 82, "FAT32", 5) == 0) return "FAT32";
+    if (kstrncmp((const char *)s + 54, "FAT1", 4) == 0) return "FAT16";
+    if (kstrncmp((const char *)s, "LUKS", 4) == 0) return "LUKS (Linux, verschlüsselt)";
+    if (read_sec(lba + 2, s) == 0 && s[56] == 0x53 && s[57] == 0xEF) return "ext (Linux)";
+    return "unbekannt";
+}
+
+static void describe_part(char *o, size_t cap, int nr, uint64_t lba, uint64_t secs, int esp)
+{
+    size_t n = kstrlen(o);
+    if (n + 1 < cap)
+        ksnprintf(o + n, cap - n, "  Partition %d: %llu MB, %s%s\n", nr, (unsigned long long)(secs / 2048u), part_content(lba),
+                  esp ? ", Startpartition" : "");
+}
+
+void fat32_internal_describe(char *o, size_t cap)
+{
+    uint8_t s[512];
+    int parts = 0;
+    uint64_t f = lock_vol(0);
+    if (!blk_ready()) {
+        ksnprintf(o, cap, "Keine eingebaute Platte gefunden\n");
+        spinlock_release(&g_fat_lock, f);
+        return;
+    }
+    ksnprintf(o, cap, "Platte: '%s' (%s), %llu MB\n", ahci_is_ready() ? ahci_model() : nvme_model(), ahci_is_ready() ? "SATA" : "NVMe",
+              (unsigned long long)(blk_sectors() / 2048u));
+    if (read_sec(0, s) == 0 && s[510] == 0x55 && s[511] == 0xAA) {
+        MbrPartEntry pe[4];
+        kmemcpy(pe, s + 446, sizeof(pe));
+        int gpt = 0;
+        for (int i = 0; i < 4; ++i) gpt |= pe[i].part_type == 0xEE;
+        GptHeader gh;
+        if (gpt && read_sec(1, s) == 0) {
+            kmemcpy(&gh, s, sizeof(gh));
+            for (uint32_t p = 0; gh.signature == 0x5452415020494645ULL && gh.part_entry_size == 128 && p < 32 && p < gh.num_part_entries; ++p) {
+                GptPartEntry ge;
+                if (read_sec(gh.part_entry_lba + p / 4u, s) != 0) break;
+                kmemcpy(&ge, s + (p % 4u) * 128u, sizeof(ge));
+                if (ge.first_lba > 0 && ge.last_lba > ge.first_lba)
+                    describe_part(o, cap, ++parts, ge.first_lba, ge.last_lba - ge.first_lba + 1, is_esp_guid(ge.type_guid));
+            }
+        } else if (!gpt) {
+            for (int i = 0; i < 4; ++i)
+                if (pe[i].part_type && pe[i].start_lba && pe[i].sector_count)
+                    describe_part(o, cap, ++parts, pe[i].start_lba, pe[i].sector_count, pe[i].part_type == 0xEF);
+        }
+    }
+    if (!parts) {
+        size_t n = kstrlen(o);
+        ksnprintf(o + n, cap - n, "  Keine Partitionen erkannt (leer oder unbekanntes Format)\n");
+    }
+    spinlock_release(&g_fat_lock, f);
+}
+
+uint64_t fat32v_free_kib(int vol)
+{
+    enum { CHUNK = 32 };
+    uint8_t *buf = (uint8_t *)kmalloc(CHUNK * 512u);
+    if (!buf) return 0;
+    uint64_t freec = 0, spc = 0;
+    for (uint32_t sec = 0;; sec += CHUNK) {
+        uint64_t f = lock_vol(vol);
+        uint32_t ents = g_vol.total_clusters + 2u, first = sec * 128u;
+        spc = g_vol.spc;
+        int stop = !g_vol.mounted || first >= ents || blk_read(g_vol.fat_start_lba + sec, CHUNK, buf) != 0;
+        spinlock_release(&g_fat_lock, f);
+        if (stop) break;
+        for (uint32_t i = 0; i < CHUNK * 128u && first + i < ents; ++i) {
+            uint32_t v;
+            kmemcpy(&v, buf + i * 4u, 4);
+            if (first + i >= 2 && (v & FAT32_MASK) == 0) ++freec;
+        }
+    }
+    kfree(buf);
+    return freec * spc / 2u;
+}
+
+static int format_locked(const char *label)
+{
     uint64_t disk_secs = blk_sectors();
     if (disk_secs < 70000) {
         serial_puts("[FAT32] Disk too small for FAT32 (<35 MiB)\n");
@@ -903,8 +1239,6 @@ int fat32_format_disk(const char *label)
     uint32_t tmp_clusters = (uint32_t)((part_secs - reserved) / spc);
     uint32_t fat_secs = (tmp_clusters * 4u + 511u) / 512u;
 
-    uint64_t f = spinlock_acquire(&g_fat_lock);
-
     /* 1. Write MBR */
     uint8_t sec[512];
     kmemset(sec, 0, sizeof(sec));
@@ -915,7 +1249,7 @@ int fat32_format_disk(const char *label)
     pe->sector_count = (uint32_t)part_secs;
     sec[510] = 0x55;
     sec[511] = 0xAA;
-    if (write_sec(0, sec) != 0) { spinlock_release(&g_fat_lock, f); return -1; }
+    if (write_sec(0, sec) != 0) return -1;
 
     /* 2. Write FAT32 VBR + Backup VBR */
     kmemset(sec, 0, sizeof(sec));
@@ -948,7 +1282,6 @@ int fat32_format_disk(const char *label)
     sec[510] = 0x55;
     sec[511] = 0xAA;
     if (write_sec(part_lba, sec) != 0 || write_sec(part_lba + 6, sec) != 0) {
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
 
@@ -966,14 +1299,13 @@ int fat32_format_disk(const char *label)
 
     /* 4. Zero both FAT tables + root cluster */
     uint8_t *zeros = (uint8_t *)kcalloc(1, 32 * 512);
-    if (!zeros) { spinlock_release(&g_fat_lock, f); return -1; }
+    if (!zeros) return -1;
     uint64_t fat_lba = part_lba + reserved;
     uint32_t total_fat_secs = num_fats * fat_secs + spc;
     for (uint32_t off = 0; off < total_fat_secs; off += 32) {
         uint32_t cnt = (total_fat_secs - off > 32) ? 32 : (total_fat_secs - off);
         if (blk_write(fat_lba + off, cnt, zeros) != 0) {
             kfree(zeros);
-            spinlock_release(&g_fat_lock, f);
             return -1;
         }
     }
@@ -988,13 +1320,31 @@ int fat32_format_disk(const char *label)
     write_sec(fat_lba, sec);
     write_sec(fat_lba + fat_secs, sec);
 
-    spinlock_release(&g_fat_lock, f);
-    return fat32_mount();
+    return 0;
 }
 
-int fat32_stat(const char *rel_path, int *is_dir_out, size_t *size_out)
+int fat32_format_disk(const char *label)
 {
-    uint64_t f = spinlock_acquire(&g_fat_lock);
+    uint64_t f = lock_vol(0); /* always the built-in disk, never a stick */
+    int rc = -1;
+    if (blk_ready()) {
+        cache_drop();
+        kmemset(&g_vol, 0, sizeof(g_vol));
+        diskguard_open(0, blk_sectors());
+        rc = format_locked(label);
+        if (cache_flush() != 0) rc = -1;
+        diskguard_close();
+    }
+    if (rc == 0) rc = mount_locked(); /* opens the new partition */
+    if (rc == 0) g_disk_vol = 0;
+    g_change++;
+    spinlock_release(&g_fat_lock, f);
+    return rc;
+}
+
+int fat32v_stat(int vol, const char *rel_path, int *is_dir_out, size_t *size_out)
+{
+    uint64_t f = lock_vol(vol);
     FoundDirEnt ent;
     int is_root = 0;
     if (resolve_path(rel_path, &ent, &is_root) != 0) {
@@ -1012,9 +1362,9 @@ int fat32_stat(const char *rel_path, int *is_dir_out, size_t *size_out)
     return 0;
 }
 
-int fat32_read_file(const char *rel_path, uint8_t **buf_out, size_t *size_out)
+int fat32v_read_file(int vol, const char *rel_path, uint8_t **buf_out, size_t *size_out)
 {
-    uint64_t f = spinlock_acquire(&g_fat_lock);
+    uint64_t f = lock_vol(vol);
     FoundDirEnt ent;
     int is_root = 0;
     if (resolve_path(rel_path, &ent, &is_root) != 0 || is_root || (ent.raw.attr & ATTR_DIR)) {
@@ -1054,6 +1404,11 @@ int fat32_read_file(const char *rel_path, uint8_t **buf_out, size_t *size_out)
     out[done] = '\0';
 
     kfree(cl_buf);
+    if (done < sz) { /* chain ends early: damaged file or read error */
+        kfree(out);
+        spinlock_release(&g_fat_lock, f);
+        return -1;
+    }
     if (buf_out) *buf_out = out;
     else kfree(out);
     if (size_out) *size_out = done;
@@ -1061,20 +1416,35 @@ int fat32_read_file(const char *rel_path, uint8_t **buf_out, size_t *size_out)
     return 0;
 }
 
-int fat32_write_file(const char *rel_path, const void *data, size_t size)
+/* We do not keep the free-space counter up to date, so mark it "unknown" before the
+ * first change. Other systems then count again instead of trusting an old value. */
+static void fsinfo_unknown(void)
 {
-    uint64_t f = spinlock_acquire(&g_fat_lock);
+    if (g_vol.fsinfo_done) return;
+    g_vol.fsinfo_done = 1;
+    if (g_vol.fs_info_sector == 0 || g_vol.fs_info_sector >= g_vol.reserved_sectors) return;
+    uint8_t sec[512];
+    uint32_t a, b, none = 0xFFFFFFFFu;
+    if (read_sec(g_vol.part_lba + g_vol.fs_info_sector, sec) != 0) return;
+    kmemcpy(&a, sec, 4);
+    kmemcpy(&b, sec + 484, 4);
+    if (a != 0x41615252u || b != 0x61417272u) return;
+    kmemcpy(sec + 488, &none, 4);
+    kmemcpy(sec + 492, &none, 4);
+    (void)write_sec(g_vol.part_lba + g_vol.fs_info_sector, sec);
+}
+
+static int write_file_locked(const char *rel_path, const void *data, size_t size)
+{
     uint32_t parent_clus = 0;
     char leaf[FAT32_MAX_NAME];
     if (resolve_parent(rel_path, &parent_clus, leaf) != 0) {
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
 
     FoundDirEnt existing;
     int exists = (find_in_dir(parent_clus, leaf, 0, 0, 0, &existing) == 0);
     if (exists && (existing.raw.attr & ATTR_DIR)) {
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
 
@@ -1085,16 +1455,14 @@ int fat32_write_file(const char *rel_path, const void *data, size_t size)
     if (size > 0 && data) {
         uint8_t *cl_buf = (uint8_t *)kmalloc(cl_sz);
         if (!cl_buf) {
-            spinlock_release(&g_fat_lock, f);
             return -1;
         }
         size_t off = 0;
         while (off < size) {
-            uint32_t nc = fat_alloc_cluster(prev_clus);
+            uint32_t nc = fat_alloc_cluster(prev_clus, 0);
             if (!nc) {
                 if (first_clus) fat_free_chain(first_clus);
                 kfree(cl_buf);
-                spinlock_release(&g_fat_lock, f);
                 return -1;
             }
             if (!first_clus) first_clus = nc;
@@ -1105,12 +1473,18 @@ int fat32_write_file(const char *rel_path, const void *data, size_t size)
             if (write_cluster(nc, cl_buf) != 0) {
                 fat_free_chain(first_clus);
                 kfree(cl_buf);
-                spinlock_release(&g_fat_lock, f);
                 return -1;
             }
             off += chunk;
         }
         kfree(cl_buf);
+    }
+
+    /* Data and tables first, the directory entry last: a stick pulled out half way
+     * then still has the old file and not a broken new one. */
+    if (cache_flush() != 0) {
+        if (first_clus) fat_free_chain(first_clus);
+        return -1;
     }
 
     if (exists) {
@@ -1119,7 +1493,6 @@ int fat32_write_file(const char *rel_path, const void *data, size_t size)
         if (!cl_buf || read_cluster(existing.entry_cluster, cl_buf) != 0) {
             if (cl_buf) kfree(cl_buf);
             if (first_clus) fat_free_chain(first_clus);
-            spinlock_release(&g_fat_lock, f);
             return -1;
         }
         FatDirEnt *de = &((FatDirEnt *)cl_buf)[existing.entry_idx];
@@ -1130,37 +1503,45 @@ int fat32_write_file(const char *rel_path, const void *data, size_t size)
         kfree(cl_buf);
         if (rc == 0 && old_clus >= 2)
             fat_free_chain(old_clus);
-        spinlock_release(&g_fat_lock, f);
         return rc;
     }
 
     int rc = insert_dir_entry(parent_clus, leaf, ATTR_ARCHIVE, first_clus, (uint32_t)size);
     if (rc != 0 && first_clus)
         fat_free_chain(first_clus);
+    return rc;
+}
+
+int fat32v_write_file(int vol, const char *rel_path, const void *data, size_t size)
+{
+    uint64_t f = lock_vol(vol);
+    int rc = -1;
+    if (may_write()) {
+        fsinfo_unknown();
+        rc = write_file_locked(rel_path, data, size);
+        if (cache_flush() != 0) rc = -1;
+    }
+    g_change++;
     spinlock_release(&g_fat_lock, f);
     return rc;
 }
 
-int fat32_mkdir(const char *rel_path)
+static int mkdir_locked(const char *rel_path)
 {
-    uint64_t f = spinlock_acquire(&g_fat_lock);
     FoundDirEnt existing;
     int is_root = 0;
     if (resolve_path(rel_path, &existing, &is_root) == 0) {
-        spinlock_release(&g_fat_lock, f);
         return (is_root || (existing.raw.attr & ATTR_DIR)) ? 0 : -1;
     }
 
     uint32_t parent_clus = 0;
     char leaf[FAT32_MAX_NAME];
     if (resolve_parent(rel_path, &parent_clus, leaf) != 0) {
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
 
-    uint32_t dir_clus = fat_alloc_cluster(0);
+    uint32_t dir_clus = fat_alloc_cluster(0, 1);
     if (!dir_clus) {
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
 
@@ -1168,7 +1549,6 @@ int fat32_mkdir(const char *rel_path)
     uint8_t *cl_buf = (uint8_t *)kcalloc(1, cl_sz);
     if (!cl_buf) {
         fat_free_chain(dir_clus);
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
     FatDirEnt *ents = (FatDirEnt *)cl_buf;
@@ -1187,20 +1567,30 @@ int fat32_mkdir(const char *rel_path)
     kfree(cl_buf);
     if (rc != 0 || insert_dir_entry(parent_clus, leaf, ATTR_DIR, dir_clus, 0) != 0) {
         fat_free_chain(dir_clus);
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
-    spinlock_release(&g_fat_lock, f);
     return 0;
 }
 
-int fat32_delete(const char *rel_path)
+int fat32v_mkdir(int vol, const char *rel_path)
 {
-    uint64_t f = spinlock_acquire(&g_fat_lock);
+    uint64_t f = lock_vol(vol);
+    int rc = -1;
+    if (may_write()) {
+        fsinfo_unknown();
+        rc = mkdir_locked(rel_path);
+        if (cache_flush() != 0) rc = -1;
+    }
+    g_change++;
+    spinlock_release(&g_fat_lock, f);
+    return rc;
+}
+
+static int delete_locked(const char *rel_path)
+{
     FoundDirEnt ent;
     int is_root = 0;
     if (resolve_path(rel_path, &ent, &is_root) != 0 || is_root) {
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
 
@@ -1209,7 +1599,6 @@ int fat32_delete(const char *rel_path)
         Fat32DirItem child;
         int cnt = 0;
         if (find_in_dir(clus, 0, &child, 1, &cnt, 0) != 0 || cnt > 0) {
-            spinlock_release(&g_fat_lock, f);
             return -1;
         }
     }
@@ -1218,7 +1607,6 @@ int fat32_delete(const char *rel_path)
     uint8_t *cl_buf = (uint8_t *)kmalloc(cl_sz);
     if (!cl_buf || read_cluster(ent.entry_cluster, cl_buf) != 0) {
         if (cl_buf) kfree(cl_buf);
-        spinlock_release(&g_fat_lock, f);
         return -1;
     }
     FatDirEnt *ents = (FatDirEnt *)cl_buf;
@@ -1238,13 +1626,26 @@ int fat32_delete(const char *rel_path)
     kfree(cl_buf);
     if (rc == 0 && clus >= 2)
         fat_free_chain(clus);
+    return rc;
+}
+
+int fat32v_delete(int vol, const char *rel_path)
+{
+    uint64_t f = lock_vol(vol);
+    int rc = -1;
+    if (may_write()) {
+        fsinfo_unknown();
+        rc = delete_locked(rel_path);
+        if (cache_flush() != 0) rc = -1;
+    }
+    g_change++;
     spinlock_release(&g_fat_lock, f);
     return rc;
 }
 
-int fat32_list(const char *rel_dir, Fat32DirItem *out_items, int max_out)
+int fat32v_list(int vol, const char *rel_dir, Fat32DirItem *out_items, int max_out)
 {
-    uint64_t f = spinlock_acquire(&g_fat_lock);
+    uint64_t f = lock_vol(vol);
     FoundDirEnt ent;
     int is_root = 0;
     if (resolve_path(rel_dir, &ent, &is_root) != 0) {
@@ -1263,11 +1664,25 @@ int fat32_list(const char *rel_dir, Fat32DirItem *out_items, int max_out)
     return (rc == 0) ? cnt : -1;
 }
 
-void fat32_get_info(char *label_out, size_t label_cap,
+int fat32_stat(const char *p, int *d, size_t *z)                 { return fat32v_stat(g_disk_vol, p, d, z); }
+int fat32_read_file(const char *p, uint8_t **b, size_t *z)       { return fat32v_read_file(g_disk_vol, p, b, z); }
+int fat32_write_file(const char *p, const void *b, size_t z)     { return fat32v_write_file(g_disk_vol, p, b, z); }
+int fat32_mkdir(const char *p)                                   { return fat32v_mkdir(g_disk_vol, p); }
+int fat32_delete(const char *p)                                  { return fat32v_delete(g_disk_vol, p); }
+int fat32_list(const char *p, Fat32DirItem *o, int max)          { return fat32v_list(g_disk_vol, p, o, max); }
+
+void fat32_get_info(char *label_out, size_t label_cap, uint64_t *total_kib_out, uint64_t *free_kib_out,
+                    const char **part_kind_out, uint64_t *part_lba_out)
+{
+    fat32v_get_info(g_disk_vol, label_out, label_cap, total_kib_out, free_kib_out, part_kind_out, part_lba_out);
+}
+
+void fat32v_get_info(int vol, char *label_out, size_t label_cap,
                     uint64_t *total_kib_out, uint64_t *free_kib_out,
                     const char **part_kind_out, uint64_t *part_lba_out)
 {
-    if (!g_vol.mounted) {
+    const Fat32Vol *v = &g_vols[(vol >= 0 && vol < FAT32_VOLS) ? vol : 0];
+    if (!v->mounted) {
         if (label_out && label_cap) label_out[0] = '\0';
         if (total_kib_out) *total_kib_out = 0;
         if (free_kib_out) *free_kib_out = 0;
@@ -1275,9 +1690,9 @@ void fat32_get_info(char *label_out, size_t label_cap,
         if (part_lba_out) *part_lba_out = 0;
         return;
     }
-    if (label_out && label_cap) kstrncpy(label_out, g_vol.label, label_cap);
-    if (total_kib_out) *total_kib_out = ((uint64_t)g_vol.total_clusters * g_vol.spc * 512ULL) / 1024ULL;
+    if (label_out && label_cap) kstrncpy(label_out, v->label, label_cap);
+    if (total_kib_out) *total_kib_out = ((uint64_t)v->total_clusters * v->spc * 512ULL) / 1024ULL;
     if (free_kib_out) *free_kib_out = 0;
-    if (part_kind_out) *part_kind_out = g_vol.part_kind;
-    if (part_lba_out) *part_lba_out = g_vol.part_lba;
+    if (part_kind_out) *part_kind_out = v->part_kind;
+    if (part_lba_out) *part_lba_out = v->part_lba;
 }

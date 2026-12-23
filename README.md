@@ -1,6 +1,26 @@
 # AI-OS (x86-64 Self-Hosted Workstation – v1.1)
 
+<p align="center">
+  <img src="assets/marinios-logo.png" alt="MariniOS Logo" width="240">
+</p>
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/marinios-desktop.png" alt="MariniOS Desktop" width="960">
+</p>
+
 Eigenentwicklung eines 64-Bit-Betriebssystems (x86-64) in **C** und **Assembler (NASM)** auf Basis des **Limine**-Bootloaders — **USB-bootfähig (BIOS + 64-Bit-UEFI)**, **Live-RAM- & SATA-fähig**, mit **eigenem C-Compiler**, **C-IDE**, **Texteditor**, **HTML-Webbrowser**, **Task Manager**, **Crash Manager**, **Netzwerkstack** und **Gemini-KI-Anbindung**.
+
+## Herkunft des Namens „Marini“
+
+**Marini** setzt sich aus **Markus** und **Gemini** zusammen. Der Name verbindet den Entwicklernamen mit der Gemini-KI, die als KI-Assistent direkt in AI-OS integriert ist.
+
+## Lizenz und Drittanbieter
+
+MariniOS steht unter der **GNU General Public License v3.0 oder später** (`GPL-3.0-or-later`). Die vollständige Lizenz befindet sich in [LICENSE](LICENSE).
+
+Enthaltene oder eingebundene Drittanbieter-Komponenten werden in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) dokumentiert. Insbesondere behält der Limine-Bootloader seine eigene BSD-2-Clause-Lizenz; seine Lizenzdatei liegt in [limine/LICENSE](limine/LICENSE).
 
 ## Architektur & Stack
 - **Architektur:** x86-64 (Higher-Half Kernel ab `0xffffffff80000000`, `-mcmodel=kernel`, 2 MiB HHDM Large Pages + isolierte User-PML4s)
@@ -14,9 +34,14 @@ Eigenentwicklung eines 64-Bit-Betriebssystems (x86-64) in **C** und **Assembler 
 - **Netzwerk (v0.9):** **Intel `e1000` & Realtek `RTL8139`**, **UDP**, **DHCP-Client**, **DNS-Resolver**, **NTP-Uhrzeit** (live in der Taskbar) sowie **TCP + HTTP/1.0 GET/POST**.
 - **Arbeiten & Selbstweiterentwicklung (v1.0):**
   - **Eigener nativer x86-64 C-Compiler (`cc`):** Kompiliert C-Quelltext direkt im OS zu ausführbaren **Ring-3-ELF64-Binaries** (inkl. System V ABI, Funktionen, Rekursion, `if`/`else`/`while`/`for`, Pointer, Arrays, Syscall-Runtime `print`/`print_int`/`sleep_ms`/`getpid`/`uptime`).
-  - **AI-OS C-IDE:** Syntax-Highlighting, Zeilennummern, `[Build CC]`, `[Run ELF]`, `[Save+SATA]` und **`[Ask AI]`** (direkt mit Gemini gekoppelt).
+  - **Menüs statt Knopfleisten:** in allen Fenstern mit Befehlen und oben am Bildschirm (System, Desktop, Sichern); mit der Tastatur über `F10`.
+  - **Fenster in jeder Größe:** an allen Rändern und Ecken ziehen, `+` oder Doppelklick auf den Titel füllt den Bildschirm. Programme ohne eigene Anpassung (Rechner, Spiele) werden mitvergrößert.
+  - **Symbole auf dem Desktop:** verschieben, umbenennen, entfernen; neue für Programme, Dateien, Ordner und Webadressen (Menü Desktop, Rechtsklick oder aus dem Explorer ziehen).
+  - **AI-OS C-IDE:** Syntax-Highlighting, Zeilennummern, Übersetzen, Starten und KI-Fragen im Menü Programm. Cursor und Auswahl mit der Maus, Doppelklick markiert ein Wort, Rückgängig/Wiederholen (`Strg+Z`/`Strg+Y`), Dateien bis 256 KB, Dateiname im Feld änderbar (z. B. `/usb/test.c`). Bei einem Fehler springt der Cursor in die Zeile.
+  - **Zwischenablage für das ganze System:** `Strg+C/X/V` und Rechtsklick-Menü in allen Fenstern mit Text, im Terminal (mit der Maus markieren), im Datei-Explorer (ganze Dateien) und im Browser; bis 1 MB.
+  - **USB-Sticks (FAT32):** werden beim Anstecken erkannt und liegen unter `/usb`, `/usb2`, `/usb3`. Im Datei-Explorer oder mit `usb eject` auswerfen.
   - **Texteditor:** Dateien im VFS und persistent auf AHCI-SATA bearbeiten/speichern.
-  - **Webbrowser:** HTTP/1.0 & lokale VFS-Dateien mit HTML-Rendering (`<h1>`, `<p>`, `<li>`, `<b>`, klickbare `<a href>`-Links).
+  - **Webbrowser MariniWeb:** eigene Engine als Ring-3-Programm mit HTTPS (TLS 1.3), HTML, CSS, Bildern (auch WebP und SVG), Webfonts, JavaScript (QuickJS), Formularen, Tabs, Suche, Zoom, Downloads und Lesezeichen.
   - **Gemini-KI-Anbindung (`Gemini AI` Fenster & `gemini`-Shellbefehl):** HTTP->HTTPS Bridge über [`tools/gemini_bridge.py`](tools/gemini_bridge.py) (erzeugt C-Code direkt für die C-IDE).
 - **Stabilität & Systemüberwachung (v1.1):**
   - **Task Manager:** Live-Balken für **Physischen RAM** (MiB + `%`), **Kernel-Heap** (KiB + `%`), **Pro-Prozess-Speicherverbrauch (`MEM(KiB)`)**, Zeilenauswahl, `[End Task]` (`kill <pid>`), `[Clear Dead]` (`reap`) und Schnellstart von ELF-Programmen.
@@ -34,6 +59,25 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run
 # Oder über emulierten USB-Storage in 64-Bit-UEFI (OVMF):
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Run -Uefi
 ```
+
+### Zustand des Systems behalten
+Menü **Sichern** oben am Bildschirm: Dateien aus `/home`, eigene Ordner, Symbole, Einstellungen, Fenster und offene Programme landen in `marinios-zustand.tar` auf der Platte, im USB-Image oder auf einem Stick (FAT32). Danach sichert MariniOS von selbst und lädt den neuesten Stand beim Start. Im Image speichern heißt: vom USB-Image starten, nicht von der ISO (die ist nur lesbar):
+```powershell
+-drive if=none,id=sys,format=raw,file=ai-os-usb.img -device usb-storage,bus=xhci.0,drive=sys,bootindex=0
+```
+
+### Eingebaute Festplatten sind geschützt
+- Eine Platte, die nicht von MariniOS eingerichtet wurde (z. B. mit Windows), ist nur lesbar. Ihre FAT32-Partition erscheint unter `/intern`.
+- Startet MariniOS von einem Stick, ist dieser Stick `/disk` und der erste Ort für **Jetzt sichern**. Eine eigene, von MariniOS eingerichtete Platte bleibt `/disk` und beschreibbar.
+- Freigeben: **Sichern > Interne Platte beschreibbar** (zweimal wählen) oder `disk unlock`. Gilt bis zum Ausschalten und nur für diese eine Partition. Die Startpartition des Rechners (EFI) lässt sich nicht freigeben.
+- `disk` zeigt Name, Größe und Partitionen der Platte.
+- `format fat32` und `install format` löschen die **ganze** Platte. Sie zeigen vorher, was darauf ist, und nennen eine Zahl. Erst derselbe Befehl mit dieser Zahl löscht.
+
+### USB-Stick in QEMU anstecken
+```powershell
+-drive if=none,id=stick,format=raw,file=usb-stick.img -device usb-storage,bus=xhci.0,drive=stick
+```
+Voraussetzung ist `-device qemu-xhci,id=xhci`. Für mehr als drei USB-Geräte `qemu-xhci,id=xhci,p2=8,p3=8` nehmen, sonst fügt QEMU einen Hub ein.
 
 ### Auf einen echten USB-Stick schreiben
 - **`build\ai-os-usb.img`** (natives **BIOS + UEFI FAT32 USB-Disk-Image**) mit **Rufus**, **balenaEtcher** oder `dd` auf den USB-Stick schreiben.

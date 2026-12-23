@@ -1,8 +1,10 @@
 #include "syscall.h"
+#include "../cpu/rtc.h"
 #include "../dev/clip.h"
 #include "../drivers/audio.h"
 #include "../drivers/serial.h"
 #include "../drivers/timer.h"
+#include "../fs/fat32.h"
 #include "../fs/vfs.h"
 #include "../gui/uwin.h"
 #include "../lib/kstring.h"
@@ -11,12 +13,14 @@
 #include "../mm/pmm.h"
 #include "../mm/vmm.h"
 #include "../net/net.h"
+#include "../net/stream.h"
 #include "../sched/sched.h"
 
 #define TERM_OUT_CAP 8192
 #define TERM_IN_CAP  1024
 #define MAX_PROC_FDS 16
-#define MAX_HEAP_SZ  (64ULL * 1024ULL * 1024ULL)
+#define MAX_HEAP_SZ  (256ULL * 1024ULL * 1024ULL)
+#define MAX_FD_SIZE  (32ULL * 1024ULL * 1024ULL)
 
 static char g_term_out[TERM_OUT_CAP];
 static volatile uint32_t g_term_head = 0;
@@ -168,16 +172,18 @@ uint32_t term_get_fg_pid(void)
     return g_fg_pid;
 }
 
-static void close_fd_slot(KernelFd *kfd)
+static int close_fd_slot(KernelFd *kfd)
 {
     if (!kfd || !kfd->used)
-        return;
+        return -1;
+    int rc = 0;
     if (kfd->dirty && kfd->path[0]) {
-        vfs_write_file(kfd->path, kfd->buf ? (const void *)kfd->buf : (const void *)"", kfd->size);
+        rc = vfs_write_file(kfd->path, kfd->buf ? (const void *)kfd->buf : (const void *)"", kfd->size);
     }
     if (kfd->buf)
         kfree(kfd->buf);
     kmemset(kfd, 0, sizeof(*kfd));
+    return rc;
 }
 
 static void syscall_on_proc_exit(uint32_t pid)
@@ -187,7 +193,7 @@ static void syscall_on_proc_exit(uint32_t pid)
     uint64_t f = spinlock_acquire(&g_fd_lock);
     for (int i = 0; i < TOTAL_FD_SLOTS; ++i) {
         if (g_fds[i].used && g_fds[i].owner_pid == pid) {
-            close_fd_slot(&g_fds[i]);
+            (void)close_fd_slot(&g_fds[i]);
         }
     }
     spinlock_release(&g_fd_lock, f);
@@ -267,10 +273,17 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             }
             if (kfd->flags & SYS_O_APPEND)
                 kfd->pos = kfd->size;
+            if (len > MAX_FD_SIZE || kfd->pos > MAX_FD_SIZE - len) {
+                spinlock_release(&g_fd_lock, fl);
+                kfree(tmp);
+                frame->rax = (uint64_t)-1;
+                break;
+            }
             size_t needed = kfd->pos + len;
             if (needed + 1 > kfd->cap) {
                 size_t ncap = (needed + 1) * 2;
                 if (ncap < 512) ncap = 512;
+                if (ncap > MAX_FD_SIZE + 1) ncap = MAX_FD_SIZE + 1;
                 uint8_t *nb = (uint8_t *)krealloc(kfd->buf, ncap);
                 if (!nb) {
                     spinlock_release(&g_fd_lock, fl);
@@ -280,6 +293,10 @@ static uint64_t handle_syscall(InterruptFrame *frame)
                 }
                 kfd->buf = nb;
                 kfd->cap = ncap;
+            }
+            /* Zero-fill hole if seeking past EOF to prevent kernel heap data leak */
+            if (kfd->pos > kfd->size) {
+                kmemset(kfd->buf + kfd->size, 0, kfd->pos - kfd->size);
             }
             kmemcpy(kfd->buf + kfd->pos, tmp, len);
             kfd->pos += len;
@@ -386,8 +403,9 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             }
             if (got == 0) {
                 frame->rax = (uint64_t)-11; /* EAGAIN */
+            } else if (copy_to_user(cr3, a2, tmp, got) != 0) {
+                frame->rax = (uint64_t)-1;
             } else {
-                copy_to_user(cr3, a2, tmp, got);
                 frame->rax = got;
             }
         done_read:
@@ -413,9 +431,9 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             kmemcpy(tmp, kfd->buf + kfd->pos, n);
             kfd->pos += n;
             spinlock_release(&g_fd_lock, fl);
-            copy_to_user(cr3, a2, tmp, n);
+            int cpy_rc = copy_to_user(cr3, a2, tmp, n);
             kfree(tmp);
-            frame->rax = n;
+            frame->rax = (cpy_rc == 0) ? n : (uint64_t)-1;
         } else {
             spinlock_release(&g_fd_lock, fl);
             frame->rax = 0;
@@ -432,9 +450,9 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             frame->rax = (uint64_t)-1;
             break;
         }
-        close_fd_slot(kfd);
+        int wrc = close_fd_slot(kfd); /* the file is written here: disk full, stick gone, ... */
         spinlock_release(&g_fd_lock, fl);
-        frame->rax = 0;
+        frame->rax = wrc == 0 ? 0 : (uint64_t)-1;
         break;
     }
 
@@ -483,29 +501,24 @@ static uint64_t handle_syscall(InterruptFrame *frame)
     case SYS_READDIR: {
         char path[128];
         int max_cnt = (int)a3;
-        if (max_cnt <= 0 || max_cnt > 24 || copy_user_str(cr3, path, a1, sizeof(path)) < 0) {
+        if (max_cnt > VFS_LIST_MAX) max_cnt = VFS_LIST_MAX;
+        if (max_cnt <= 0 || copy_user_str(cr3, path, a1, sizeof(path)) < 0) {
             frame->rax = (uint64_t)-1;
             break;
         }
-        VfsNode *nodes[24];
-        int n = vfs_list(path, nodes, max_cnt);
-        if (n < 0) {
-            frame->rax = (uint64_t)-1;
-            break;
-        }
+        VfsItem *items = (VfsItem *)kmalloc((size_t)max_cnt * sizeof(VfsItem));
+        int n = items ? vfs_list_copy(path, items, max_cnt) : -1;
         for (int i = 0; i < n; ++i) {
             SysDirent de;
             kmemset(&de, 0, sizeof(de));
-            kstrncpy(de.name, nodes[i]->name, sizeof(de.name));
-            de.type = (nodes[i]->type == VFS_DIR) ? 2u : 1u;
-            de.size = nodes[i]->size;
-            if (copy_to_user(cr3, a2 + (uint64_t)i * sizeof(SysDirent), &de, sizeof(de)) != 0) {
-                frame->rax = (uint64_t)-1;
-                goto done_readdir;
-            }
+            kstrncpy(de.name, items[i].name, sizeof(de.name));
+            de.type = (items[i].type == VFS_DIR) ? 2u : 1u;
+            de.size = items[i].size;
+            if (copy_to_user(cr3, a2 + (uint64_t)i * sizeof(SysDirent), &de, sizeof(de)) != 0)
+                n = -1;
         }
-        frame->rax = (uint64_t)n;
-    done_readdir:
+        if (items) kfree(items);
+        frame->rax = (uint64_t)(int64_t)n;
         break;
     }
 
@@ -541,7 +554,7 @@ static uint64_t handle_syscall(InterruptFrame *frame)
             break;
         }
         if (inc < 0) {
-            uint64_t dec = (uint64_t)(-inc);
+            uint64_t dec = (uint64_t)(-(inc + 1)) + 1ULL;
             if (dec > old_end - cur->heap_start) {
                 frame->rax = (uint64_t)-1;
                 break;
@@ -656,13 +669,26 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         break;
     }
 
+    case SYS_WIN_RESIZE: {
+        if (a2 == 0) {
+            uwin_announce_resizable((int)a1, cur->pid, (int32_t)((a3 >> 16) & 0xFFFFu), (int32_t)(a3 & 0xFFFFu));
+            frame->rax = 0;
+            break;
+        }
+        uint64_t va = 0;
+        int rc = uwin_resize_buffer((int)a1, cur->pid, cr3, (int32_t)((a2 >> 16) & 0xFFFFu), (int32_t)(a2 & 0xFFFFu), &va);
+        if (rc == 0 && a3 && copy_to_user(cr3, a3, &va, sizeof(va)) != 0) rc = -1;
+        frame->rax = (uint64_t)(int64_t)rc;
+        break;
+    }
+
     case SYS_WIN_CLOSE:
         frame->rax = (uint64_t)uwin_close((int)a1, cur->pid);
         break;
 
     case SYS_CLIP_SET: {
         size_t len = (size_t)a2;
-        if (len >= CLIP_MAX_BYTES) len = CLIP_MAX_BYTES - 1;
+        if (len >= CLIP_MAX_BYTES) { frame->rax = (uint64_t)-1; break; } /* too long: keep the old content */
         if (len == 0 || !a1) {
             clip_clear();
             frame->rax = 0;
@@ -682,8 +708,8 @@ static uint64_t handle_syscall(InterruptFrame *frame)
 
     case SYS_CLIP_GET: {
         size_t cap = (size_t)a2;
-        if (!a1 || cap == 0) { frame->rax = 0; break; }
-        if (cap > CLIP_MAX_BYTES) cap = CLIP_MAX_BYTES;
+        if (!a1 || cap == 0) { frame->rax = clip_len(); break; } /* only the length */
+        if (cap > clip_len() + 1) cap = clip_len() + 1;
         char *tmp = (char *)kmalloc(cap);
         if (!tmp) { frame->rax = (uint64_t)-1; break; }
         int n = clip_get(tmp, cap);
@@ -737,8 +763,8 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         uint8_t *tmp = (uint8_t *)kmalloc(cap ? cap : 1);
         if (!tmp) { frame->rax = (uint64_t)-1; break; }
         int rc = net_tcp_recv((int)a1, tmp, cap, 200);
-        if (rc > 0)
-            copy_to_user(cr3, a2, tmp, (size_t)rc);
+        if (rc > 0 && copy_to_user(cr3, a2, tmp, (size_t)rc) != 0)
+            rc = -1;
         kfree(tmp);
         frame->rax = (uint64_t)rc;
         break;
@@ -770,16 +796,73 @@ static uint64_t handle_syscall(InterruptFrame *frame)
         if (!buf) { frame->rax = (uint64_t)-1; break; }
         size_t blen = 0;
         int status = net_http_get(url, buf, cap, &blen);
-        if (status > 0 && blen > 0)
-            copy_to_user(cr3, req.out_ptr, buf, (blen < cap) ? blen : cap);
+        if (status > 0 && blen > 0) {
+            if (copy_to_user(cr3, req.out_ptr, buf, (blen < cap) ? blen : cap) != 0)
+                status = -1;
+        }
         if (req.out_len_ptr) {
             uint64_t bl64 = (uint64_t)blen;
-            copy_to_user(cr3, req.out_len_ptr, &bl64, sizeof(bl64));
+            if (copy_to_user(cr3, req.out_len_ptr, &bl64, sizeof(bl64)) != 0)
+                status = -1;
         }
         kfree(buf);
         frame->rax = (uint64_t)status;
         break;
     }
+
+    case SYS_STREAM_OPEN: {
+        char host[256];
+        if (copy_user_str(cr3, host, a1, sizeof(host)) < 0) { frame->rax = (uint64_t)-1; break; }
+        frame->rax = (uint64_t)(int64_t)stream_open(cur->pid, host, (uint16_t)a2, (int)((a2 >> 16) & 1u));
+        break;
+    }
+
+    case SYS_STREAM_SEND: {
+        size_t len = (size_t)a3;
+        if (len > 16384) len = 16384;
+        uint8_t *tmp = (uint8_t *)kmalloc(len ? len : 1);
+        int64_t rc = -1;
+        if (tmp && copy_from_user(cr3, tmp, a2, len) == 0)
+            rc = stream_send(cur->pid, (int)a1, tmp, len);
+        if (tmp) kfree(tmp);
+        frame->rax = (uint64_t)rc;
+        break;
+    }
+
+    case SYS_STREAM_RECV: {
+        size_t cap = (size_t)(a3 & 0xFFFFFFFFu);
+        uint32_t timeout = (uint32_t)(a3 >> 32);
+        if (cap > 16384) cap = 16384;
+        if (timeout > 5000) timeout = 5000;
+        if (cap == 0 || vmm_check_user_range(cr3, a2, cap, 1) != 0) { frame->rax = (uint64_t)-1; break; }
+        uint8_t *tmp = (uint8_t *)kmalloc(cap);
+        if (!tmp) { frame->rax = (uint64_t)-1; break; }
+        int64_t rc = stream_recv(cur->pid, (int)a1, tmp, cap, timeout);
+        if (rc > 0 && copy_to_user(cr3, a2, tmp, (size_t)rc) != 0) rc = -1;
+        kfree(tmp);
+        frame->rax = (uint64_t)rc;
+        break;
+    }
+
+    case SYS_STREAM_CLOSE:
+        stream_close(cur->pid, (int)a1);
+        frame->rax = 0;
+        break;
+
+    case SYS_NET_STRERROR: {
+        const char *msg = net_http_strerror((int)(int64_t)a1);
+        size_t n = kstrlen(msg) + 1;
+        frame->rax = (n <= a3 && copy_to_user(cr3, a2, msg, n) == 0) ? 0 : (uint64_t)-1;
+        break;
+    }
+
+    case SYS_TIME:
+        frame->rax = (uint64_t)rtc_read_unix();
+        break;
+
+    case SYS_DISK_READY:
+        frame->rax = fat32v_writable(fat32_disk_volume()) ? 1u : 0u;
+        break;
 
     case SYS_YIELD:
         __asm__ volatile("cli");

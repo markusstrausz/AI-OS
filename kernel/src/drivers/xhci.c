@@ -2,12 +2,16 @@
 #include "drivers/pci.h"
 #include "drivers/ps2.h"
 #include "drivers/serial.h"
+#include "drivers/timer.h"
 #include "lib/kstring.h"
+#include "lib/sync.h"
 #include "mm/pmm.h"
 #include "mm/vmm.h"
 
-#define XHCI_RING_TRBS 64
-#define XHCI_MAX_HID   8
+#define XHCI_RING_TRBS      64
+#define XHCI_MAX_HID        8
+#define USB_REPEAT_DELAY_MS 420u
+#define USB_REPEAT_RATE_MS  40u
 
 /* TRB Types */
 #define TRB_NORMAL          1u
@@ -16,8 +20,11 @@
 #define TRB_STATUS_STAGE    4u
 #define TRB_LINK            6u
 #define TRB_ENABLE_SLOT     9u
+#define TRB_DISABLE_SLOT    10u
 #define TRB_ADDRESS_DEV     11u
 #define TRB_CONFIG_EP       12u
+#define TRB_RESET_EP        14u
+#define TRB_SET_DEQUEUE     16u
 #define TRB_TRANSFER_EVT    32u
 #define TRB_CMD_COMPLETE    33u
 
@@ -51,6 +58,7 @@ typedef struct {
     uint16_t  abs_max_x;
     uint16_t  abs_max_y;
     uint64_t  dev_ctx_phys;
+    uint64_t  inp_phys;
     uint8_t  *dev_ctx_virt;
     uint64_t  ring_base_phys;
     XhciTrb  *ep0_ring;
@@ -62,6 +70,9 @@ typedef struct {
     uint8_t  *report_buf;
     uint64_t  report_phys;
     uint8_t   prev_keys[6];
+    uint8_t   repeat_usage;
+    uint8_t   repeat_mod;
+    uint64_t  repeat_next_ms;
 } XhciHidDev;
 
 static volatile uint8_t *g_cap = 0;
@@ -113,6 +124,8 @@ typedef struct __attribute__((packed)) {
 
 typedef struct {
     int       ready;
+    XhciHidDev ctl;        /* control endpoint of the stick */
+    const char *problem;   /* why it cannot be used, or NULL */
     uint8_t   slot_id;
     uint8_t   in_dci;
     uint8_t   out_dci;
@@ -133,8 +146,23 @@ typedef struct {
     char      model[40];
 } XhciMscDev;
 
-static XhciMscDev g_msc;
+#define MSC_BUF_SECTORS 64u                  /* one transfer: 32 KiB */
+#define MSC_BUF_PAGES   (MSC_BUF_SECTORS / 8u)
+
+static XhciMscDev  g_mscs[XHCI_MAX_MSC];
+static XhciMscDev *M = &g_mscs[0];           /* the one being worked on */
+#define g_msc (*M)
 static void msc_probe_after_enum(void);
+
+/* What is plugged into which root port */
+typedef struct {
+    uint8_t  attached;   /* device set up (or given up on) */
+    uint8_t  tries;
+    uint64_t due_ms;     /* set up when this time is reached, 0 = nothing to do */
+} PortState;
+static PortState g_ports[256];
+static uint64_t  g_scan_ms = 0;
+static uint8_t   g_wait_port = 0;            /* port of the transfer being waited for */
 static void dispatch_hid_transfer(uint8_t slot, uint32_t cc);
 
 static inline uint32_t x_read32(volatile uint8_t *base, uint32_t off)
@@ -185,7 +213,10 @@ static void ring_doorbell(uint8_t slot_id, uint32_t target)
 
 static int poll_event(uint32_t want_type, uint8_t want_slot, XhciTrb *out_trb)
 {
-    for (int t = 0; t < 2000000; ++t) {
+    uint32_t gone_off = g_wait_port ? 0x400u + (g_wait_port - 1u) * 0x10u : 0;
+    for (int t = 0; t < (gone_off ? 60000000 : 2000000); ++t) {
+        if (gone_off && (t & 0x3FFF) == 0x3FFF && !(x_read32(g_op, gone_off) & 1u))
+            return -1; /* unplugged */
         XhciTrb ev = g_ev_ring[g_ev_idx];
         uint32_t cyc = ev.control & 1u;
         if (cyc == g_ev_pcs) {
@@ -215,10 +246,12 @@ static int poll_event(uint32_t want_type, uint8_t want_slot, XhciTrb *out_trb)
 
 static int xhci_cmd(uint64_t param, uint32_t status, uint32_t ctrl, uint8_t *slot_out)
 {
+    uint64_t fl = irq_save(); /* no other task may take events from the ring meanwhile */
     ring_push(g_cmd_ring, g_cmd_phys, &g_cmd_idx, &g_cmd_pcs, param, status, ctrl);
     ring_doorbell(0, 0);
-    XhciTrb ev;
+    XhciTrb ev = {0, 0, 0};
     int cc = poll_event(TRB_CMD_COMPLETE, 0, &ev);
+    irq_restore(fl);
     if (slot_out)
         *slot_out = (uint8_t)((ev.control >> 24) & 0xFFu);
     return (cc == 1) ? 0 : -1;
@@ -227,6 +260,7 @@ static int xhci_cmd(uint64_t param, uint32_t status, uint32_t ctrl, uint8_t *slo
 static int xhci_ctrl_xfer(XhciHidDev *dev, uint8_t bmReq, uint8_t bReq, uint16_t wVal,
                           uint16_t wIdx, uint16_t wLen, void *buf_out)
 {
+    uint64_t fl = irq_save();
     uint64_t ep0_phys = dev->ring_base_phys;
     uint8_t *dma_virt = dev->dev_ctx_virt + 3072;
     uint64_t dma_phys = dev->dev_ctx_phys + 3072;
@@ -257,6 +291,7 @@ static int xhci_ctrl_xfer(XhciHidDev *dev, uint8_t bmReq, uint8_t bReq, uint16_t
 
     XhciTrb ev;
     int cc = poll_event(TRB_TRANSFER_EVT, dev->slot_id, &ev);
+    irq_restore(fl);
     if (cc != 1 && cc != 13)
         return -1;
     if (wLen > 0 && buf_out && (bmReq & 0x80u))
@@ -280,10 +315,29 @@ static uint32_t default_ep0_mps(uint32_t speed)
     return 8;
 }
 
+static XhciHidDev g_new; /* device being set up */
+static int g_hub_seen = 0;
+
+/* 1 once after a USB hub was plugged in */
+int xhci_take_hub_notice(void) { int h = g_hub_seen; g_hub_seen = 0; return h; }
+
+/* Give slot and memory of a device back */
+static void release_device(XhciHidDev *d)
+{
+    if (d->slot_id) {
+        (void)xhci_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | ((uint32_t)d->slot_id << 24), 0);
+        g_dcbaa_virt[d->slot_id] = 0;
+    }
+    if (d->dev_ctx_phys)   pmm_free_page(d->dev_ctx_phys);
+    if (d->inp_phys)       pmm_free_page(d->inp_phys);
+    if (d->ring_base_phys) pmm_free_page(d->ring_base_phys);
+    kmemset(d, 0, sizeof(*d));
+}
+
+/* 0 = input device, 1 = mass storage (probe it), -1 = nothing usable */
+static int port_connected(uint32_t p);
 static int setup_usb_port(uint32_t port_num)
 {
-    if (g_hid_count >= XHCI_MAX_HID)
-        return -1;
 
     uint32_t p_off = 0x400u + (port_num - 1u) * 0x10u;
     uint32_t portsc = x_read32(g_op, p_off);
@@ -308,6 +362,7 @@ static int setup_usb_port(uint32_t port_num)
     if ((portsc & 2u) == 0)
         return -1;
     uint32_t speed = (portsc >> 10) & 0xFu;
+    spin_delay(200000); /* reset recovery */
 
     uint8_t slot_id = 0;
     if (xhci_cmd(0, 0, (TRB_ENABLE_SLOT << 10), &slot_id) != 0 || slot_id == 0)
@@ -320,20 +375,29 @@ static int setup_usb_port(uint32_t port_num)
     uint64_t dev_phys  = pmm_alloc_page();
     uint64_t inp_phys  = pmm_alloc_page();
     uint64_t ring_phys = pmm_alloc_page();
-    if (!dev_phys || !inp_phys || !ring_phys)
+    if (!dev_phys || !inp_phys || !ring_phys) {
+        if (dev_phys)  pmm_free_page(dev_phys);
+        if (inp_phys)  pmm_free_page(inp_phys);
+        if (ring_phys) pmm_free_page(ring_phys);
+        (void)xhci_cmd(0, 0, (TRB_DISABLE_SLOT << 10) | ((uint32_t)slot_id << 24), 0);
         return -1;
+    }
 
     uint8_t *dev_virt  = (uint8_t *)(uintptr_t)phys_to_virt(dev_phys);
     uint8_t *inp_virt  = (uint8_t *)(uintptr_t)phys_to_virt(inp_phys);
     uint8_t *ring_virt = (uint8_t *)(uintptr_t)phys_to_virt(ring_phys);
 
+    kmemset(dev_virt, 0, 4096);
+    kmemset(inp_virt, 0, 4096);
+    kmemset(ring_virt, 0, 4096);
     g_dcbaa_virt[slot_id] = dev_phys;
 
-    XhciHidDev *hid = &g_hids[g_hid_count];
+    XhciHidDev *hid = &g_new;
     kmemset(hid, 0, sizeof(*hid));
     hid->slot_id        = slot_id;
     hid->port_id        = (uint8_t)port_num;
     hid->dev_ctx_phys   = dev_phys;
+    hid->inp_phys       = inp_phys;
     hid->dev_ctx_virt   = dev_virt;
     hid->ring_base_phys = ring_phys;
     hid->ep0_ring       = (XhciTrb *)ring_virt;
@@ -364,6 +428,12 @@ static int setup_usb_port(uint32_t port_num)
     uint8_t dev_desc[18];
     if (xhci_ctrl_xfer(hid, 0x80, 6, 0x0100, 0, 18, dev_desc) != 0)
         return -1;
+
+    if (dev_desc[4] == 9) { /* devices behind a hub cannot be reached */
+        g_hub_seen = 1;
+        g_ports[port_num].tries = 3;
+        return -1;
+    }
 
     uint16_t vid = (uint16_t)(dev_desc[8]  | ((uint16_t)dev_desc[9]  << 8));
     uint16_t pid = (uint16_t)(dev_desc[10] | ((uint16_t)dev_desc[11] << 8));
@@ -443,8 +513,11 @@ static int setup_usb_port(uint32_t port_num)
             }
             moff += dlen;
         }
-        if (cur_if_msc || (msc_in_ep && msc_out_ep && !g_msc.ready)) {
-            if (!msc_in_ep || !msc_out_ep || g_msc.ready) return -1;
+        if (msc_in_ep && msc_out_ep) {
+            M = 0;
+            for (int i = 0; i < XHCI_MAX_MSC && !M; ++i)
+                if (!g_mscs[i].slot_id) M = &g_mscs[i];
+            if (!M) { M = &g_mscs[0]; return -1; }
             if (xhci_ctrl_xfer(hid, 0x00, 9, cfg_val, 0, 0, 0) != 0) return -1;
             uint8_t in_dci  = (uint8_t)(msc_in_ep * 2u + 1u);
             uint8_t out_dci = (uint8_t)(msc_out_ep * 2u);
@@ -469,11 +542,18 @@ static int setup_usb_port(uint32_t port_num)
             if (xhci_cmd(inp_phys, 0, (TRB_CONFIG_EP << 10) | ((uint32_t)slot_id << 24), 0) != 0)
                 return -1;
 
-            uint64_t dma_p  = pmm_alloc_page();
-            uint64_t data_p = pmm_alloc_page();
+            /* The data buffer must not cross a 64 KiB boundary */
+            static uint64_t dma_pages[XHCI_MAX_MSC], data_pages[XHCI_MAX_MSC];
+            int mi = (int)(M - g_mscs);
+            if (!dma_pages[mi])  dma_pages[mi] = pmm_alloc_page();
+            if (!data_pages[mi]) data_pages[mi] = pmm_alloc_pages(2u * MSC_BUF_PAGES);
+            uint64_t dma_p = dma_pages[mi], data_p = data_pages[mi];
             if (!dma_p || !data_p) return -1;
+            uint64_t cut = (data_p + 0xFFFFu) & ~0xFFFFull;
+            if (data_p + MSC_BUF_SECTORS * 512u > cut && cut > data_p) data_p = cut;
 
             kmemset(&g_msc, 0, sizeof(g_msc));
+            g_msc.ctl       = *hid;
             g_msc.slot_id   = slot_id;
             g_msc.in_dci    = in_dci;
             g_msc.out_dci   = out_dci;
@@ -496,6 +576,12 @@ static int setup_usb_port(uint32_t port_num)
     }
 
     if (ep_addr == 0)
+        return -1;
+
+    int free_hid = -1;
+    for (int i = 0; i < XHCI_MAX_HID && free_hid < 0; ++i)
+        if (!g_hids[i].active) free_hid = i;
+    if (free_hid < 0)
         return -1;
 
     /* SET_CONFIGURATION */
@@ -570,6 +656,8 @@ static int setup_usb_port(uint32_t port_num)
     if (xhci_cmd(inp_phys, 0, (TRB_CONFIG_EP << 10) | ((uint32_t)slot_id << 24), 0) != 0)
         return -1;
 
+    g_hids[free_hid] = *hid;
+    hid = &g_hids[free_hid];
     hid->active = 1;
     g_hid_count++;
     if (kind == HID_KEYBOARD) g_has_kbd = 1;
@@ -583,7 +671,7 @@ static int setup_usb_port(uint32_t port_num)
     return 0;
 }
 
-static char hid_usage_to_ascii(uint8_t usage, int shift, int ctrl, int altgr)
+static char hid_usage_plain(uint8_t usage, int shift, int ctrl, int altgr)
 {
     int is_de = (ps2_get_keymap() == KEYMAP_DE);
     if (usage >= 0x04 && usage <= 0x1D) {
@@ -592,7 +680,7 @@ static char hid_usage_to_ascii(uint8_t usage, int shift, int ctrl, int altgr)
             if (base == 'y') base = 'z';
             else if (base == 'z') base = 'y';
         }
-        if (ctrl) return (char)(base - 'a' + 1);
+        if (ctrl) return ps2_ctrl_letter(base);
         if (altgr && is_de && base == 'q') return '@';
         return shift ? (char)(base - 'a' + 'A') : base;
     }
@@ -614,14 +702,14 @@ static char hid_usage_to_ascii(uint8_t usage, int shift, int ctrl, int altgr)
     }
     if (is_de) {
         switch (usage) {
-            case 0x2D: return shift ? '?' : '-';
+            case 0x2D: return shift ? '?' : (char)0xDF; /* Latin-1 */
             case 0x2E: return shift ? '`' : '\'';
-            case 0x2F: return shift ? '{' : '[';
+            case 0x2F: return (char)(shift ? 0xDC : 0xFC);
             case 0x30: return shift ? '*' : '+';
             case 0x31:
             case 0x32: return shift ? '\'' : '#';
-            case 0x33: return shift ? ':' : ';';
-            case 0x34: return shift ? '"' : '\'';
+            case 0x33: return (char)(shift ? 0xD6 : 0xF6);
+            case 0x34: return (char)(shift ? 0xC4 : 0xE4);
             case 0x35: return shift ? '~' : '^';
             case 0x36: return shift ? ';' : ',';
             case 0x37: return shift ? ':' : '.';
@@ -649,12 +737,25 @@ static char hid_usage_to_ascii(uint8_t usage, int shift, int ctrl, int altgr)
         case 0x36: return shift ? '<' : ',';
         case 0x37: return shift ? '>' : '.';
         case 0x38: return shift ? '?' : '/';
+        case 0x43: return (char)PS2_KEY_F10;
         case 0x4F: return PS2_KEY_RIGHT;
         case 0x50: return PS2_KEY_LEFT;
         case 0x51: return PS2_KEY_DOWN;
         case 0x52: return PS2_KEY_UP;
+        case 0x4A: return PS2_KEY_HOME;
+        case 0x4D: return PS2_KEY_END;
+        case 0x4B: return PS2_KEY_PGUP;
+        case 0x4E: return PS2_KEY_PGDN;
         default:   return 0;
     }
+}
+
+static char hid_usage_to_ascii(uint8_t usage, int shift, int ctrl, int altgr)
+{
+    char c = hid_usage_plain(usage, shift, ctrl, altgr);
+    if (usage >= 0x4A && usage <= 0x52 && usage != 0x4C) return ps2_mod_cursor(c, shift, ctrl);
+    if (!ctrl || altgr) return c;
+    return c == '+' || c == '=' ? (char)0x80 : c == '-' ? (char)0x81 : c == '0' ? (char)0x82 : c; /* zoom keys */
 }
 
 static void handle_hid_report(XhciHidDev *dev)
@@ -665,6 +766,22 @@ static void handle_hid_report(XhciHidDev *dev)
         int ctrl  = ((mod & 0x11u) != 0); /* Left/Right Ctrl */
         int shift = ((mod & 0x22u) != 0); /* Left/Right Shift */
         int altgr = ((mod & 0x40u) != 0); /* Right Alt (AltGr) */
+
+        if (dev->repeat_usage != 0) {
+            int kept = 0;
+            for (int i = 0; i < 6; ++i) {
+                if (r[2 + i] == dev->repeat_usage) {
+                    kept = 1;
+                    break;
+                }
+            }
+            if (!kept || ctrl) {
+                dev->repeat_usage = 0;
+            } else {
+                dev->repeat_mod = mod;
+            }
+        }
+
         for (int i = 0; i < 6; ++i) {
             uint8_t code = r[2 + i];
             if (code == 0) continue;
@@ -677,8 +794,14 @@ static void handle_hid_report(XhciHidDev *dev)
             }
             if (!already) {
                 char ch = hid_usage_to_ascii(code, shift, ctrl, altgr);
-                if (ch)
+                if (ch) {
                     ps2_inject_key(ch);
+                    if (!ctrl) {
+                        dev->repeat_usage = code;
+                        dev->repeat_mod = mod;
+                        dev->repeat_next_ms = timer_uptime_ms() + USB_REPEAT_DELAY_MS;
+                    }
+                }
             }
         }
         kmemcpy(dev->prev_keys, r + 2, 6);
@@ -704,6 +827,79 @@ static void handle_hid_report(XhciHidDev *dev)
             int8_t dz = (int8_t)r[5];
             if (dz != 0)
                 ps2_inject_mouse_wheel((dz > 0) ? 1 : -1);
+        }
+    }
+}
+
+/* ---- plugging in and out ---- */
+static int port_connected(uint32_t p)
+{
+    return (int)(x_read32(g_op, 0x400u + (p - 1u) * 0x10u) & 1u);
+}
+
+static void port_attach(uint32_t p)
+{
+    PortState *ps = &g_ports[p];
+    ps->due_ms = 0;
+    if (!port_connected(p)) return;
+    kmemset(&g_new, 0, sizeof(g_new));
+    int rc = setup_usb_port(p);
+    if (rc == 1) msc_probe_after_enum();
+    if (rc < 0) {
+        if (g_new.slot_id) release_device(&g_new);
+        if (++ps->tries < 3) { ps->due_ms = timer_uptime_ms() + 200u; return; }
+        serial_printf("[xHCI] Port %u: device not supported\n", (unsigned)p);
+    }
+    ps->attached = 1;
+}
+
+static void port_detach(uint32_t p)
+{
+    g_ports[p].attached = 0;
+    for (int i = 0; i < XHCI_MAX_HID; ++i) {
+        if (!g_hids[i].active || g_hids[i].port_id != p) continue;
+        g_hids[i].active = 0;
+        release_device(&g_hids[i]);
+        g_hid_count--;
+        serial_printf("[xHCI] Input device on port %u removed\n", (unsigned)p);
+    }
+    g_has_kbd = g_has_mouse = 0;
+    for (int i = 0; i < XHCI_MAX_HID; ++i) {
+        if (!g_hids[i].active) continue;
+        if (g_hids[i].kind == HID_KEYBOARD) g_has_kbd = 1; else g_has_mouse = 1;
+    }
+    for (int i = 0; i < XHCI_MAX_MSC; ++i) {
+        if (!g_mscs[i].slot_id || g_mscs[i].ctl.port_id != p) continue;
+        uint64_t fl = irq_save();
+        XhciHidDev d = g_mscs[i].ctl;
+        kmemset(&g_mscs[i], 0, sizeof(g_mscs[i]));
+        irq_restore(fl);
+        release_device(&d);
+        serial_printf("[USB-MSC] Stick %d on port %u removed\n", i + 1, (unsigned)p);
+    }
+}
+
+/* Called from the desktop loop: looks at the ports four times a second. */
+static void ports_scan(void)
+{
+    uint64_t now = timer_uptime_ms();
+    if (now - g_scan_ms < 250u) return;
+    g_scan_ms = now;
+    for (uint32_t p = 1; p <= g_max_ports && p < 256u; ++p) {
+        uint32_t off = 0x400u + (p - 1u) * 0x10u;
+        uint32_t sc = x_read32(g_op, off);
+        PortState *ps = &g_ports[p];
+        if (sc == 0xFFFFFFFFu) return; /* controller gone */
+        if (sc & (1u << 17)) {         /* connection changed, maybe twice between two looks */
+            x_write32(g_op, off, (sc & 0x0E01C3E0u) | (1u << 17));
+            if (ps->attached) port_detach(p);
+            ps->tries = 0;
+            ps->due_ms = (sc & 1u) ? now + 200u : 0; /* let the contacts settle */
+        } else if (!(sc & 1u)) {
+            if (ps->attached) port_detach(p);
+            ps->due_ms = 0;
+        } else if (ps->due_ms && now >= ps->due_ms) {
+            port_attach(p);
         }
     }
 }
@@ -805,9 +1001,12 @@ int xhci_init(void)
         spin_delay(50);
 
     g_xhci_ready = 1;
+    spin_delay(2000000); /* give the ports time to report what is plugged in */
     for (uint32_t p = 1; p <= g_max_ports; ++p) {
-        if (setup_usb_port(p) == 1 && g_msc.ready)
-            msc_probe_after_enum();
+        uint32_t off = 0x400u + (p - 1u) * 0x10u;
+        uint32_t sc = x_read32(g_op, off);
+        if (sc & (1u << 17)) x_write32(g_op, off, (sc & 0x0E01C3E0u) | (1u << 17));
+        port_attach(p);
     }
 
     serial_printf("[xHCI] Controller online (%u ports, ctx=%uB, HID devices=%d)\n",
@@ -819,11 +1018,49 @@ static void dispatch_hid_transfer(uint8_t slot, uint32_t cc)
 {
     if (cc != 1u && cc != 13u)
         return;
-    for (int i = 0; i < g_hid_count; ++i) {
+    for (int i = 0; i < XHCI_MAX_HID; ++i) {
         if (g_hids[i].active && g_hids[i].slot_id == slot) {
             handle_hid_report(&g_hids[i]);
             queue_intr_trb(&g_hids[i]);
             break;
+        }
+    }
+}
+
+static void xhci_kbd_repeat_tick(void)
+{
+    uint64_t now = timer_uptime_ms();
+    for (int i = 0; i < XHCI_MAX_HID; ++i) {
+        XhciHidDev *dev = &g_hids[i];
+        if (!dev->active || dev->kind != HID_KEYBOARD || dev->repeat_usage == 0)
+            continue;
+
+        int still_held = 0;
+        for (int k = 0; k < 6; ++k) {
+            if (dev->prev_keys[k] == dev->repeat_usage) {
+                still_held = 1;
+                break;
+            }
+        }
+        if (!still_held) {
+            dev->repeat_usage = 0;
+            continue;
+        }
+
+        uint8_t mod = dev->repeat_mod;
+        int ctrl  = ((mod & 0x11u) != 0);
+        int shift = ((mod & 0x22u) != 0);
+        int altgr = ((mod & 0x40u) != 0);
+        if (ctrl) {
+            dev->repeat_usage = 0;
+            continue;
+        }
+
+        if (now >= dev->repeat_next_ms) {
+            char ch = hid_usage_to_ascii(dev->repeat_usage, shift, 0, altgr);
+            if (ch)
+                ps2_inject_key(ch);
+            dev->repeat_next_ms = now + USB_REPEAT_RATE_MS;
         }
     }
 }
@@ -833,6 +1070,7 @@ void xhci_poll(void)
     if (!g_xhci_ready || !g_ev_ring)
         return;
 
+    uint64_t fl = irq_save();
     int processed = 0;
     while (processed < 32) {
         XhciTrb ev = g_ev_ring[g_ev_idx];
@@ -859,6 +1097,11 @@ void xhci_poll(void)
             dispatch_hid_transfer(slot, cc);
         }
     }
+
+    irq_restore(fl);
+
+    xhci_kbd_repeat_tick();
+    ports_scan();
 }
 
 int xhci_is_ready(void)        { return g_xhci_ready; }
@@ -867,6 +1110,7 @@ int xhci_has_keyboard(void)    { return g_has_kbd; }
 int xhci_has_mouse(void)       { return g_has_mouse; }
 uint64_t xhci_event_count(void){ return g_ev_count; }
 
+/* 0 = ok, 1 = the stick refused (stall, endpoint usable again), -1 = failed */
 static int msc_bulk_xfer(int is_in, uint64_t buf_phys, uint32_t len)
 {
     XhciTrb *ring = is_in ? g_msc.in_ring : g_msc.out_ring;
@@ -880,12 +1124,20 @@ static int msc_bulk_xfer(int is_in, uint64_t buf_phys, uint32_t len)
     ring_doorbell(g_msc.slot_id, dci);
     XhciTrb ev;
     int cc = poll_event(TRB_TRANSFER_EVT, g_msc.slot_id, &ev);
-    return (cc == 1 || cc == 13) ? 0 : -1;
+    if (cc == 1 || cc == 13) return 0;
+    if (cc < 0) return -1;
+
+    /* Halted: reset the endpoint here and in the stick, continue behind the bad request */
+    uint32_t ctl = ((uint32_t)g_msc.slot_id << 24) | (dci << 16);
+    if (xhci_cmd(0, 0, (TRB_RESET_EP << 10) | ctl, 0) != 0) return -1;
+    if (xhci_cmd((rphys + (uint64_t)*idx * sizeof(XhciTrb)) | (*pcs & 1u), 0, (TRB_SET_DEQUEUE << 10) | ctl, 0) != 0) return -1;
+    if (xhci_ctrl_xfer(&g_msc.ctl, 0x02, 1, 0, (uint16_t)((dci >> 1) | (is_in ? 0x80u : 0u)), 0, 0) != 0) return -1;
+    return 1;
 }
 
-static int msc_scsi_cmd(const uint8_t cdb[16], uint8_t cb_len, int dir_in, void *buf, uint32_t xfer_len)
+/* 0 = ok, -1 = the stick says no, -2 = no answer */
+static int msc_scsi_run(const uint8_t cdb[16], uint8_t cb_len, int dir_in, void *buf, uint32_t xfer_len)
 {
-    if (!g_msc.ready || xfer_len > 4096u) return -1;
     UsbBotCbw *cbw = (UsbBotCbw *)g_msc.dma_virt;
     kmemset(cbw, 0, sizeof(*cbw));
     cbw->sig      = 0x43425355u;
@@ -897,19 +1149,38 @@ static int msc_scsi_cmd(const uint8_t cdb[16], uint8_t cb_len, int dir_in, void 
     kmemcpy(cbw->cb, cdb, cb_len);
 
     if (msc_bulk_xfer(0, g_msc.dma_phys, 31u) != 0)
-        return -1;
+        return -2;
+    int refused = 0;
     if (xfer_len > 0) {
         if (!dir_in && buf) kmemcpy(g_msc.data_virt, buf, xfer_len);
-        if (msc_bulk_xfer(dir_in, g_msc.data_phys, xfer_len) != 0)
-            return -1;
-        if (dir_in && buf) kmemcpy(buf, g_msc.data_virt, xfer_len);
+        int rc = msc_bulk_xfer(dir_in, g_msc.data_phys, xfer_len);
+        if (rc < 0) return -2;
+        refused = rc;
+        if (dir_in && buf && !rc) kmemcpy(buf, g_msc.data_virt, xfer_len);
     }
-    if (msc_bulk_xfer(1, g_msc.dma_phys + 64u, 13u) != 0)
-        return -1;
-    const UsbBotCsw *csw = (const UsbBotCsw *)(g_msc.dma_virt + 64u);
-    if (csw->sig != 0x53425355u || csw->status != 0)
+    UsbBotCsw *csw = (UsbBotCsw *)(g_msc.dma_virt + 64u);
+    kmemset(csw, 0, sizeof(*csw));
+    int rc = msc_bulk_xfer(1, g_msc.dma_phys + 64u, 13u);
+    if (rc == 1) rc = msc_bulk_xfer(1, g_msc.dma_phys + 64u, 13u); /* once more after a stall */
+    if (rc != 0)
+        return -2;
+    if (csw->sig != 0x53425355u || csw->tag != cbw->tag || csw->status != 0 || refused)
         return -1;
     return 0;
+}
+
+static int msc_scsi_cmd(const uint8_t cdb[16], uint8_t cb_len, int dir_in, void *buf, uint32_t xfer_len)
+{
+    if (!g_msc.ready || xfer_len > MSC_BUF_SECTORS * 512u) return -1;
+    g_wait_port = g_msc.ctl.port_id;
+    int rc = msc_scsi_run(cdb, cb_len, dir_in, buf, xfer_len);
+    g_wait_port = 0;
+    if (rc == -2) { /* no answer at all: the rings are out of step now, do not use it any more */
+        if (port_connected(g_msc.ctl.port_id)) g_msc.problem = "antwortet nicht";
+        g_msc.ready = 0;
+        rc = -1;
+    }
+    return rc;
 }
 
 static void msc_probe_after_enum(void)
@@ -931,14 +1202,14 @@ static void msc_probe_after_enum(void)
         if (m[0]) kstrncpy(g_msc.model, m, sizeof(g_msc.model));
     }
 
-    for (int t = 0; t < 5; ++t) {
+    for (int t = 0; t < 20; ++t) {
         kmemset(cdb, 0, sizeof(cdb));
         cdb[0] = 0x00u; /* TEST UNIT READY */
         if (msc_scsi_cmd(cdb, 6u, 1, 0, 0) == 0) break;
         kmemset(cdb, 0, sizeof(cdb));
         cdb[0] = 0x03u; cdb[4] = 18u; /* REQUEST SENSE */
         (void)msc_scsi_cmd(cdb, 6u, 1, buf, 18u);
-        spin_delay(10000);
+        spin_delay(1000000);
     }
 
     kmemset(cdb, 0, sizeof(cdb));
@@ -946,64 +1217,90 @@ static void msc_probe_after_enum(void)
     if (msc_scsi_cmd(cdb, 10u, 1, buf, 8u) == 0) {
         uint32_t last_lba = ((uint32_t)buf[0] << 24) | ((uint32_t)buf[1] << 16) |
                             ((uint32_t)buf[2] << 8)  | (uint32_t)buf[3];
+        uint32_t bs = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | (uint32_t)buf[7];
+        if (bs != 512u || last_lba == 0xFFFFFFFFu) {
+            g_msc.problem = (bs != 512u) ? "Sektorgröße wird nicht unterstützt" : "größer als 2 TB";
+            g_msc.ready = 0;
+            serial_printf("[USB-MSC] '%s': unsupported (block size %u)\n", g_msc.model, (unsigned)bs);
+            return;
+        }
         g_msc.sector_count = (uint64_t)last_lba + 1ULL;
         serial_printf("[USB-MSC] Ready: '%s' (%llu MiB, %llu sectors)\n",
                       g_msc.model,
                       (unsigned long long)((g_msc.sector_count * 512ULL) / (1024ULL * 1024ULL)),
                       (unsigned long long)g_msc.sector_count);
     } else {
+        g_msc.problem = "antwortet nicht (kein Medium?)";
         g_msc.ready = 0;
     }
 }
 
-int xhci_msc_is_ready(void)        { return g_msc.ready; }
-const char *xhci_msc_model(void)   { return g_msc.ready ? g_msc.model : "none"; }
-uint64_t xhci_msc_sector_count(void){ return g_msc.ready ? g_msc.sector_count : 0; }
+int xhci_msc_ready(int i)          { return i >= 0 && i < XHCI_MAX_MSC && g_mscs[i].ready && g_mscs[i].sector_count > 0; }
+int xhci_msc_present(int i)        { return i >= 0 && i < XHCI_MAX_MSC && g_mscs[i].slot_id != 0 && (g_mscs[i].sector_count > 0 || g_mscs[i].problem); }
+const char *xhci_msc_problem(int i){ return g_mscs[i].problem; }
+const char *xhci_msc_name(int i)   { return g_mscs[i].model; }
+uint64_t xhci_msc_sectors(int i)   { return xhci_msc_ready(i) ? g_mscs[i].sector_count : 0; }
 
-int xhci_msc_read_sectors(uint64_t lba, uint32_t count, void *buf)
+int xhci_msc_is_ready(void)
 {
-    if (!g_msc.ready || !buf || count == 0) return -1;
-    uint8_t *dst = (uint8_t *)buf;
-    while (count > 0) {
-        uint32_t n = (count > 8u) ? 8u : count;
-        uint8_t cdb[16];
-        kmemset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x28u; /* READ(10) */
-        cdb[2] = (uint8_t)((lba >> 24) & 0xFFu);
-        cdb[3] = (uint8_t)((lba >> 16) & 0xFFu);
-        cdb[4] = (uint8_t)((lba >> 8)  & 0xFFu);
-        cdb[5] = (uint8_t)(lba & 0xFFu);
-        cdb[7] = (uint8_t)((n >> 8) & 0xFFu);
-        cdb[8] = (uint8_t)(n & 0xFFu);
-        if (msc_scsi_cmd(cdb, 10u, 1, dst, n * 512u) != 0)
-            return -1;
-        lba += n;
-        count -= n;
-        dst += n * 512u;
-    }
+    for (int i = 0; i < XHCI_MAX_MSC; ++i) if (xhci_msc_ready(i)) return 1;
     return 0;
 }
 
-int xhci_msc_write_sectors(uint64_t lba, uint32_t count, const void *buf)
+const char *xhci_msc_model(void)
 {
-    if (!g_msc.ready || !buf || count == 0) return -1;
-    const uint8_t *src = (const uint8_t *)buf;
-    while (count > 0) {
-        uint32_t n = (count > 8u) ? 8u : count;
+    for (int i = 0; i < XHCI_MAX_MSC; ++i) if (xhci_msc_ready(i)) return g_mscs[i].model;
+    return "none";
+}
+
+static int msc_rw(int i, int wr, uint64_t lba, uint32_t count, uint8_t *p)
+{
+    if (!xhci_msc_ready(i) || !p || count == 0 || lba + count > g_mscs[i].sector_count) return -1;
+    uint64_t fl = irq_save();
+    M = &g_mscs[i];
+    int rc = 0;
+    while (count > 0 && rc == 0) {
+        uint32_t n = (count > MSC_BUF_SECTORS) ? MSC_BUF_SECTORS : count;
         uint8_t cdb[16];
         kmemset(cdb, 0, sizeof(cdb));
-        cdb[0] = 0x2Au; /* WRITE(10) */
-        cdb[2] = (uint8_t)((lba >> 24) & 0xFFu);
-        cdb[3] = (uint8_t)((lba >> 16) & 0xFFu);
-        cdb[4] = (uint8_t)((lba >> 8)  & 0xFFu);
-        cdb[5] = (uint8_t)(lba & 0xFFu);
-        cdb[7] = (uint8_t)((n >> 8) & 0xFFu);
-        cdb[8] = (uint8_t)(n & 0xFFu);
-        if (msc_scsi_cmd(cdb, 10u, 0, (void *)(uintptr_t)src, n * 512u) != 0)
-            return -1;
+        cdb[0] = wr ? 0x2Au : 0x28u; /* WRITE(10) / READ(10) */
+        cdb[2] = (uint8_t)(lba >> 24);
+        cdb[3] = (uint8_t)(lba >> 16);
+        cdb[4] = (uint8_t)(lba >> 8);
+        cdb[5] = (uint8_t)lba;
+        cdb[7] = (uint8_t)(n >> 8);
+        cdb[8] = (uint8_t)n;
+        rc = msc_scsi_cmd(cdb, 10u, !wr, p, n * 512u);
+        if (rc != 0 && port_connected(g_msc.ctl.port_id)) { /* ask why, then once more */
+            uint8_t sc[16], sense[18];
+            kmemset(sc, 0, sizeof(sc));
+            sc[0] = 0x03u; sc[4] = 18u;
+            kmemset(sense, 0, sizeof(sense));
+            (void)msc_scsi_cmd(sc, 6u, 1, sense, 18u);
+            if ((sense[2] & 0x0Fu) != 7u) /* 7 = write protected */
+                rc = msc_scsi_cmd(cdb, 10u, !wr, p, n * 512u);
+        }
         lba += n;
         count -= n;
-        src += n * 512u;
+        p += n * 512u;
     }
+    irq_restore(fl);
+    return rc ? -1 : 0;
+}
+
+int xhci_msc_read(int i, uint64_t lba, uint32_t count, void *buf)        { return msc_rw(i, 0, lba, count, (uint8_t *)buf); }
+int xhci_msc_write(int i, uint64_t lba, uint32_t count, const void *buf) { return msc_rw(i, 1, lba, count, (uint8_t *)(uintptr_t)buf); }
+
+/* Before unplugging: let the stick empty its own buffer */
+int xhci_msc_sync(int i)
+{
+    if (!xhci_msc_ready(i)) return -1;
+    uint64_t fl = irq_save();
+    uint8_t cdb[16];
+    kmemset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x35u; /* SYNCHRONIZE CACHE, optional for sticks */
+    M = &g_mscs[i];
+    (void)msc_scsi_cmd(cdb, 10u, 0, 0, 0);
+    irq_restore(fl);
     return 0;
 }

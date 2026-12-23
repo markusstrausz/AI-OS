@@ -13,14 +13,18 @@
  *   - built-ins: print(), prints(), print_int(), sleep_ms(), yield(), getpid(), uptime(), exit()
  * ========================================================================= */
 
-#define CC_CODE_CAP   16384
-#define CC_DATA_CAP   4096
+#define CC_CODE_CAP   49152
+#define CC_DATA_CAP   16384
 #define CC_MAX_VARS   64
-#define CC_MAX_FUNCS  32
-#define CC_MAX_PATCH  64
-#define CC_MAX_DEFS   32
-#define ELF_HDR_SZ    120u  /* 64B Elf64_Ehdr + 56B Elf64_Phdr */
+#define CC_MAX_FUNCS  128
+#define CC_MAX_PATCH  1024
+#define CC_MAX_DEFS   128
 #define ELF_VBASE     0x400000ULL
+/* Fixed places in the program image, so every address is known while compiling:
+ * headers, global variables, strings, code */
+#define CC_GLOB_OFF   0x80u
+#define CC_DATA_OFF   (CC_GLOB_OFF + CC_MAX_VARS * 8u)
+#define CC_CODE_OFF   (CC_DATA_OFF + CC_DATA_CAP)
 
 typedef enum {
     TK_EOF = 0, TK_NUM, TK_STR, TK_ID,
@@ -79,6 +83,7 @@ typedef struct {
 
     uint8_t    *code;
     uint32_t    code_len;
+    uint8_t    *globs;
     uint8_t    *rodata;
     uint32_t    rodata_len;
 
@@ -98,7 +103,7 @@ typedef struct {
     LoopPatch   lpatches[CC_MAX_PATCH];
     int         lpatch_cnt;
     int         loop_depth;
-    uint32_t    ret_patches[32];
+    uint32_t    ret_patches[CC_MAX_VARS];
     int         ret_patch_cnt;
 
     DefSym      defs[CC_MAX_DEFS];
@@ -146,6 +151,7 @@ static void em64(CC *c, uint64_t v)
 
 static void patch32(CC *c, uint32_t off, uint32_t val)
 {
+    if (off + 4 > CC_CODE_CAP) { cc_error(c, "code buffer overflow"); return; }
     c->code[off]     = (uint8_t)(val & 0xFFu);
     c->code[off + 1] = (uint8_t)((val >> 8) & 0xFFu);
     c->code[off + 2] = (uint8_t)((val >> 16) & 0xFFu);
@@ -245,15 +251,35 @@ static void skip_ws_comments(CC *c)
                 while (*c->p == ' ' || *c->p == '\t') c->p++;
                 int neg = 0;
                 if (*c->p == '-') { neg = 1; c->p++; }
-                if (*c->p >= '0' && *c->p <= '9' && c->def_cnt < CC_MAX_DEFS) {
+                if (*c->p >= '0' && *c->p <= '9') {
                     int64_t val = 0;
-                    while (*c->p >= '0' && *c->p <= '9') {
-                        val = val * 10 + (*c->p - '0');
-                        c->p++;
+                    if (c->p[0] == '0' && (c->p[1] == 'x' || c->p[1] == 'X')) {
+                        c->p += 2;
+                        while ((*c->p >= '0' && *c->p <= '9') || (*c->p >= 'a' && *c->p <= 'f') || (*c->p >= 'A' && *c->p <= 'F')) {
+                            char d = *c->p++;
+                            int dig = (d <= '9') ? (d - '0') : ((d <= 'F') ? (d - 'A' + 10) : (d - 'a' + 10));
+                            val = (val << 4) | dig;
+                        }
+                    } else {
+                        while (*c->p >= '0' && *c->p <= '9') {
+                            val = val * 10 + (*c->p - '0');
+                            c->p++;
+                        }
                     }
-                    kstrncpy(c->defs[c->def_cnt].name, dname, 32);
-                    c->defs[c->def_cnt].val = neg ? -val : val;
-                    c->def_cnt++;
+                    int64_t final_val = neg ? -val : val;
+                    int updated = 0;
+                    for (int di = 0; di < c->def_cnt; ++di) {
+                        if (kstrcmp(c->defs[di].name, dname) == 0) {
+                            c->defs[di].val = final_val;
+                            updated = 1;
+                            break;
+                        }
+                    }
+                    if (!updated && c->def_cnt < CC_MAX_DEFS) {
+                        kstrncpy(c->defs[c->def_cnt].name, dname, 32);
+                        c->defs[c->def_cnt].val = final_val;
+                        c->def_cnt++;
+                    }
                 }
             }
             while (*c->p && *c->p != '\n') c->p++;
@@ -418,6 +444,8 @@ static void add_call(CC *c, uint32_t func_idx)
         c->patches[c->patch_cnt].patch_off = c->code_len;
         c->patches[c->patch_cnt].func_idx  = func_idx;
         c->patch_cnt++;
+    } else {
+        cc_error(c, "too many function calls");
     }
     em32(c, 0);
 }
@@ -428,10 +456,7 @@ static void expr(CC *c);
 static int parse_lvalue_addr(CC *c, VarSym *v)
 {
     if (v->is_global) {
-        /* Placeholder patched once rodata base is placed; encode as ELF_VBASE + rodata + off later?
-         * Keep globals clean: place globals in BSS/data right after rodata or keep locals-first.
-         * Use fixed scratch page at 0x403000 + glob_off (within 16 KiB PT_LOAD memsz!) */
-        em_mov_rax_imm64(c, 0x403000ULL + (uint64_t)v->glob_off);
+        em_mov_rax_imm64(c, ELF_VBASE + CC_GLOB_OFF + (uint64_t)v->glob_off);
     } else {
         em_lea_local(c, v->bp_off);
     }
@@ -455,10 +480,7 @@ static void expr_primary(CC *c)
 
     if (c->tok == TK_STR) {
         uint32_t roff = add_rodata(c, c->str, (size_t)c->str_len + 1);
-        /* Emit placeholder MOV RAX, roff + magic marker patched after code_len known:
-         * Even simpler: put rodata in a separate fixed page 0x402000 (file offset 0x2000)!
-         * Then every string vaddr is KNOWN AT COMPILE TIME = 0x402000 + roff!! */
-        em_mov_rax_imm64(c, 0x402000ULL + (uint64_t)roff);
+        em_mov_rax_imm64(c, ELF_VBASE + CC_DATA_OFF + (uint64_t)roff);
         next_tok(c);
         return;
     }
@@ -625,7 +647,7 @@ static void expr_primary(CC *c)
         }
 
         if (v->is_global) {
-            em_mov_rax_imm64(c, 0x403000ULL + (uint64_t)v->glob_off);
+            em_mov_rax_imm64(c, ELF_VBASE + CC_GLOB_OFF + (uint64_t)v->glob_off);
             em_deref_rax(c, is_byte && v->type == TY_CHAR);
         } else {
             em_load_local(c, v->bp_off, v->type == TY_CHAR);
@@ -1014,6 +1036,8 @@ static void stmt(CC *c)
             c->lpatches[c->lpatch_cnt].kind      = kind;
             c->lpatches[c->lpatch_cnt].depth     = c->loop_depth;
             c->lpatch_cnt++;
+        } else {
+            cc_error(c, "too many break/continue");
         }
         em32(c, 0);
         return;
@@ -1025,8 +1049,10 @@ static void stmt(CC *c)
             expr(c);
         expect(c, ';', "expected ';'");
         em8(c, 0xE9);
-        if (c->ret_patch_cnt < 32)
+        if (c->ret_patch_cnt < CC_MAX_VARS)
             c->ret_patches[c->ret_patch_cnt++] = c->code_len;
+        else
+            cc_error(c, "too many return statements in one function");
         em32(c, 0);
         return;
     }
@@ -1258,7 +1284,15 @@ static void parse_top_level(CC *c)
             gv->is_global = 1;
             gv->glob_off  = (int32_t)c->bss_bytes;
             c->bss_bytes += 8;
-            if (c->tok == '=') { next_tok(c); if (c->tok == TK_NUM) next_tok(c); }
+            if (c->tok == '=') {
+                next_tok(c);
+                int neg = c->tok == '-';
+                if (neg) next_tok(c);
+                if (c->tok != TK_NUM) { cc_error(c, "global variables need a constant as start value"); return; }
+                int64_t v = neg ? -c->num : c->num;
+                kmemcpy(c->globs + gv->glob_off, &v, 8);
+                next_tok(c);
+            }
             expect(c, ';', "expected ';'");
             continue;
         }
@@ -1277,6 +1311,7 @@ static void parse_top_level(CC *c)
                 VarType pty = parse_base_type(c);
                 if (c->tok == '*') { pty = TY_PTR; next_tok(c); }
                 if (c->tok != TK_ID) { cc_error(c, "expected param name"); return; }
+                if (c->local_cnt >= CC_MAX_VARS) { cc_error(c, "too many parameters"); return; }
                 VarSym *pv = &c->locals[c->local_cnt++];
                 kstrncpy(pv->name, c->str, 32);
                 pv->type      = pty;
@@ -1335,26 +1370,114 @@ static void parse_top_level(CC *c)
     }
 }
 
+#define CC_PP_CAP 32768
+
+static int cc_expand_includes(const char *src, char *out, size_t cap, size_t *pos,
+                              int depth, char *diag_out, size_t diag_cap)
+{
+    if (depth > 4) {
+        if (diag_out) ksnprintf(diag_out, diag_cap, "Preprocessor: #include depth limit (>4) exceeded");
+        return -1;
+    }
+    const char *p = src;
+    int line_no = 1;
+    while (*p) {
+        const char *line_start = p;
+        const char *ws = p;
+        while (*ws == ' ' || *ws == '\t') ++ws;
+        if (*ws == '#' && kstrncmp(ws + 1, "include", 7) == 0 && (ws[8] == ' ' || ws[8] == '\t' || ws[8] == '"')) {
+            const char *q = ws + 8;
+            while (*q == ' ' || *q == '\t') ++q;
+            if (*q == '"') {
+                ++q;
+                char inc_name[128];
+                size_t ni = 0;
+                while (*q && *q != '"' && *q != '\n' && ni + 1 < sizeof(inc_name))
+                    inc_name[ni++] = *q++;
+                inc_name[ni] = '\0';
+                while (*p && *p != '\n') ++p;
+                if (*p == '\n') { ++p; ++line_no; }
+
+                char path_try[160];
+                const void *idata = 0;
+                size_t isz = 0;
+                int found = 0;
+                if (inc_name[0] == '/') {
+                    if (vfs_read_file(inc_name, &idata, &isz) == 0 && idata) found = 1;
+                } else {
+                    ksnprintf(path_try, sizeof(path_try), "/home/%s", inc_name);
+                    if (vfs_read_file(path_try, &idata, &isz) == 0 && idata) {
+                        found = 1;
+                    } else {
+                        ksnprintf(path_try, sizeof(path_try), "/include/%s", inc_name);
+                        if (vfs_read_file(path_try, &idata, &isz) == 0 && idata) found = 1;
+                    }
+                }
+                if (!found) {
+                    if (diag_out) ksnprintf(diag_out, diag_cap, "Line %d: cannot open include '%s'", line_no - 1, inc_name);
+                    return -1;
+                }
+                char *ibuf = (char *)kmalloc(isz + 1);
+                if (!ibuf) {
+                    if (diag_out) kstrncpy(diag_out, "Preprocessor: out of heap memory", diag_cap);
+                    return -1;
+                }
+                kmemcpy(ibuf, idata, isz);
+                ibuf[isz] = '\0';
+                int rc = cc_expand_includes(ibuf, out, cap, pos, depth + 1, diag_out, diag_cap);
+                kfree(ibuf);
+                if (rc != 0) return -1;
+                if (*pos + 1 < cap) out[(*pos)++] = '\n';
+                continue;
+            }
+        }
+        p = line_start;
+        while (*p) {
+            if (*pos + 1 >= cap) {
+                if (diag_out) kstrncpy(diag_out, "Preprocessor: expanded source too large (>32 KiB)", diag_cap);
+                return -1;
+            }
+            char ch = *p++;
+            out[(*pos)++] = ch;
+            if (ch == '\n') { ++line_no; break; }
+        }
+    }
+    out[*pos] = '\0';
+    return 0;
+}
+
 int cc_compile_source(const char *src, const char *out_vfs_path,
                       char *diag_out, size_t diag_cap)
 {
     if (!src || !out_vfs_path)
         return -1;
 
+    char *pp_src = (char *)kmalloc(CC_PP_CAP);
+    if (!pp_src) {
+        if (diag_out) kstrncpy(diag_out, "Out of heap memory", diag_cap);
+        return -1;
+    }
+    size_t pp_pos = 0;
+    if (cc_expand_includes(src, pp_src, CC_PP_CAP, &pp_pos, 0, diag_out, diag_cap) != 0) {
+        kfree(pp_src);
+        return -2;
+    }
+
     CC *c = (CC *)kcalloc(1, sizeof(CC));
-    uint8_t *elf = (uint8_t *)kcalloc(1, 0x4000); /* 16 KiB ELF layout */
+    uint8_t *elf = (uint8_t *)kcalloc(1, CC_CODE_OFF + CC_CODE_CAP);
     if (!c || !elf) {
-        kfree(c); kfree(elf);
+        kfree(pp_src); kfree(c); kfree(elf);
         if (diag_out) kstrncpy(diag_out, "Out of heap memory", diag_cap);
         return -1;
     }
 
-    c->code   = elf + ELF_HDR_SZ;
-    c->rodata = elf + 0x2000; /* Page at 0x402000 */
-    c->p      = src;
+    c->code   = elf + CC_CODE_OFF;
+    c->globs  = elf + CC_GLOB_OFF;
+    c->rodata = elf + CC_DATA_OFF;
+    c->p      = pp_src;
     c->line   = 1;
 
-    /* _start at ELF_VBASE + ELF_HDR_SZ (code_off 0): call main; mov rdi, rax; mov eax, 60; int 0x80 */
+    /* _start at ELF_VBASE + CC_CODE_OFF (code_off 0): call main; mov rdi, rax; mov eax, 60; int 0x80 */
     int main_idx = get_or_add_func(c, "main");
     add_call(c, (uint32_t)main_idx);
     em8(c, 0x48); em8(c, 0x89); em8(c, 0xC7); /* mov rdi, rax */
@@ -1387,14 +1510,12 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
 
     if (c->had_err) {
         if (diag_out) kstrncpy(diag_out, c->err_msg, diag_cap);
-        kfree(c); kfree(elf);
+        kfree(pp_src); kfree(c); kfree(elf);
         return -2;
     }
 
-    /* Final ELF64 image size: headers+code (up to 0x2000), rodata at 0x2000..0x3000, globals BSS at 0x3000..0x4000 */
-    uint32_t filesz = 0x2000u + c->rodata_len;
-    if (c->rodata_len == 0) filesz = ELF_HDR_SZ + c->code_len;
-    uint32_t memsz  = 0x4000u;
+    uint32_t filesz = CC_CODE_OFF + c->code_len;
+    uint32_t memsz  = filesz;
 
     /* Fill Elf64_Ehdr (64B) at elf[0] */
     elf[0] = 0x7F; elf[1] = 'E'; elf[2] = 'L'; elf[3] = 'F';
@@ -1402,7 +1523,7 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
     *(uint16_t *)(elf + 16) = 2;         /* ET_EXEC */
     *(uint16_t *)(elf + 18) = 62;        /* EM_X86_64 */
     *(uint32_t *)(elf + 20) = 1;
-    *(uint64_t *)(elf + 24) = ELF_VBASE + ELF_HDR_SZ; /* e_entry = _start */
+    *(uint64_t *)(elf + 24) = ELF_VBASE + CC_CODE_OFF; /* e_entry = _start */
     *(uint64_t *)(elf + 32) = 64;        /* e_phoff */
     *(uint16_t *)(elf + 52) = 64;        /* e_ehsize */
     *(uint16_t *)(elf + 54) = 56;        /* e_phentsize */
@@ -1422,7 +1543,7 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
     int wrc = vfs_write_file(out_vfs_path, elf, filesz);
     if (wrc != 0) {
         if (diag_out) ksnprintf(diag_out, diag_cap, "Failed writing %s", out_vfs_path);
-        kfree(c); kfree(elf);
+        kfree(pp_src); kfree(c); kfree(elf);
         return -3;
     }
 
@@ -1430,6 +1551,7 @@ int cc_compile_source(const char *src, const char *out_vfs_path,
         ksnprintf(diag_out, diag_cap, "OK: compiled -> %s (%u B text, %u B ELF)",
                   out_vfs_path, c->code_len, filesz);
     }
+    kfree(pp_src);
     kfree(c);
     kfree(elf);
     return 0;

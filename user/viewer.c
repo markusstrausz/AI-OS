@@ -1,12 +1,13 @@
-#include "libc.h"
+#include "ted.h"
+#include "umenu.h"
 
-#define WIN_W 640
-#define WIN_H 480
-#define VIEW_X 14
-#define VIEW_Y 48
-#define VIEW_W 612
-#define VIEW_H 398
-#define MAX_IMGS 16
+#define WIN_W (g_win.w)
+#define WIN_H (g_win.h)
+#define VIEW_X 8
+#define VIEW_Y 32
+#define VIEW_W (WIN_W - 16)
+#define VIEW_H (WIN_H - 62)
+#define MAX_IMGS 64
 
 static UWindow g_win;
 static uint32_t *g_img = 0;
@@ -15,7 +16,6 @@ static int g_zoom = 100; /* 25..400% */
 static char g_paths[MAX_IMGS][128];
 static int g_img_cnt = 0;
 static int g_img_idx = 0;
-static char g_status[96] = "Bereit";
 static int g_running = 1;
 
 static int ends_ci(const char *s, const char *sfx)
@@ -34,8 +34,8 @@ static int ends_ci(const char *s, const char *sfx)
 
 static void scan_dir(const char *dir)
 {
-    DirEntry ents[24];
-    int n = sys_readdir(dir, ents, 24);
+    static DirEntry ents[200];
+    int n = sys_readdir(dir, ents, 200);
     for (int i = 0; i < n && g_img_cnt < MAX_IMGS; ++i) {
         if (ents[i].type == 1 && (ends_ci(ents[i].name, ".bmp") || ends_ci(ents[i].name, ".ppm"))) {
             snprintf(g_paths[g_img_cnt++], 128, "%s/%s", dir, ents[i].name);
@@ -166,24 +166,62 @@ static int load_image_file(const char *path)
     return -1;
 }
 
+enum { M_OPEN = 1, M_SCAN, M_QUIT, M_PREV, M_NEXT, M_IN, M_OUT, M_FULL, M_FIT };
+static const MbItem m_file[] = { { "Öffnen ...", 0, M_OPEN }, { "Bilder neu suchen", 0, M_SCAN }, { "-", 0, 0 }, { "Beenden", "Esc", M_QUIT }, { 0, 0, 0 } };
+static const MbItem m_img[] = {
+    { "Vorheriges Bild", "<-", M_PREV }, { "Nächstes Bild", "->", M_NEXT }, { "-", 0, 0 }, { "Vergrößern", "+", M_IN }, { "Verkleinern", "-", M_OUT },
+    { "Originalgröße", 0, M_FULL }, { "An Fenster anpassen", 0, M_FIT }, { 0, 0, 0 }
+};
+static const MbMenu g_menus[] = { { "Datei", m_file }, { "Bild", m_img }, { 0, 0 } };
+static int g_fit = 0;
+
+static int menu_state(int cmd)
+{
+    if (cmd == M_FIT) return g_fit ? MB_CHECK : 0;
+    if (cmd == M_FULL) return !g_fit && g_zoom == 100 ? MB_CHECK : 0;
+    if (cmd == M_PREV || cmd == M_NEXT) return g_img_cnt > 1 ? 0 : MB_OFF;
+    return 0;
+}
+
+static void fit_zoom(void)
+{
+    if (!g_fit || g_img_w <= 0 || g_img_h <= 0) return;
+    int a = (int)((int64_t)(VIEW_W - 4) * 100 / g_img_w), b = (int)((int64_t)(VIEW_H - 4) * 100 / g_img_h);
+    g_zoom = a < b ? a : b;
+    if (g_zoom < 1) g_zoom = 1;
+    if (g_zoom > 800) g_zoom = 800;
+}
+
+static void rescan(void)
+{
+    g_img_cnt = 0;
+    scan_dir("/home");
+    scan_dir("/disk");
+    scan_dir("/usb");
+}
+
+static void command(int cmd)
+{
+    if (cmd == M_OPEN) ted_dlg_open(g_img_cnt ? g_paths[g_img_idx] : "/home/bild.bmp");
+    else if (cmd == M_SCAN) {
+        rescan();
+        g_img_idx = 0;
+        snprintf(g_status, sizeof(g_status), "%d Bilder gefunden", g_img_cnt);
+        if (g_img_cnt > 0) load_image_file(g_paths[0]);
+    } else if (cmd == M_QUIT) g_running = 0;
+    else if ((cmd == M_PREV || cmd == M_NEXT) && g_img_cnt > 0) {
+        g_img_idx = (g_img_idx + (cmd == M_NEXT ? 1 : g_img_cnt - 1)) % g_img_cnt;
+        load_image_file(g_paths[g_img_idx]);
+    } else if (cmd == M_IN) { g_fit = 0; g_zoom = g_zoom < 25 ? 25 : g_zoom / 25 * 25 + 25; if (g_zoom > 800) g_zoom = 800; }
+    else if (cmd == M_OUT) { g_fit = 0; g_zoom = (g_zoom - 1) / 25 * 25; if (g_zoom < 10) g_zoom = 10; }
+    else if (cmd == M_FULL) { g_fit = 0; g_zoom = 100; }
+    else if (cmd == M_FIT) g_fit = !g_fit;
+}
+
 static void render_ui(void)
 {
     uwin_clear(&g_win, 0x0B1220);
-    uwin_rect(&g_win, 0, 0, WIN_W, 40, 0x131F36);
-    uwin_rect(&g_win, 0, 40, WIN_W, 1, 0x2A3F5F);
-
-    static const char *lbls[6] = { "Vorher", "Naechstes", "Zoom -", "Zoom +", "100%", "Scan" };
-    static const int32_t bxs[6] = { 10, 82, 178, 248, 318, 380 };
-    static const int32_t bws[6] = { 66, 86,  64,  64,  54,  56 };
-    for (int i = 0; i < 6; ++i) {
-        uwin_rect(&g_win, bxs[i], 8, bws[i], 24, 0x1E293B);
-        uwin_rect_outline(&g_win, bxs[i], 8, bws[i], 24, 0x38BDF8);
-        int tw = (int)strlen(lbls[i]) * 8;
-        uwin_text(&g_win, bxs[i] + (bws[i] - tw) / 2, 16, 0xF1F5F9, 1, lbls[i]);
-    }
-    char ztxt[24];
-    snprintf(ztxt, sizeof(ztxt), "Zoom: %d%%", g_zoom);
-    uwin_text(&g_win, 452, 16, 0xFBBF24, 1, ztxt);
+    fit_zoom();
 
     /* Viewport */
     uwin_rect(&g_win, VIEW_X, VIEW_Y, VIEW_W, VIEW_H, 0x070B14);
@@ -210,16 +248,21 @@ static void render_ui(void)
     }
 
     uwin_rect(&g_win, 0, WIN_H - 24, WIN_W, 24, 0x131F36);
-    uwin_text(&g_win, 10, WIN_H - 16, 0xCBD5E1, 1, g_status);
+    char st[160];
+    snprintf(st, sizeof(st), "%s | Zoom %d%%", g_status, g_zoom);
+    uwin_text(&g_win, 10, WIN_H - 16, 0xCBD5E1, 1, st);
+    um_draw(&g_win);
+    ted_dlg_draw(&g_win);
     uwin_flush(&g_win);
 }
 
 int main(int argc, char **argv)
 {
-    if (uwin_open(&g_win, "MariniOS Image Viewer", WIN_W, WIN_H) < 0) return 1;
+    if (uwin_open(&g_win, "MariniOS Image Viewer", 640, 480) < 0) return 1;
+    uwin_resizable(&g_win, 320, 220);
+    um_init(g_menus, menu_state);
 
-    scan_dir("/home");
-    scan_dir("/disk");
+    rescan();
     if (argc > 1 && argv[1] && argv[1][0]) {
         if (load_image_file(argv[1]) != 0) generate_prism_demo();
     } else if (g_img_cnt > 0) {
@@ -234,44 +277,25 @@ int main(int argc, char **argv)
         int dirty = 0;
         while (uwin_poll(&g_win, &ev) == 1) {
             if (ev.type == EV_CLOSE) { g_running = 0; break; }
+            if (g_dlg) {
+                char path[128];
+                int r = ev.type == EV_KEY ? ted_dlg_key(ev.key, path, sizeof(path)) : ev.type == EV_MOUSE && ev.btn ? ted_dlg_click(&g_win, ev.x, ev.y, path, sizeof(path)) : 0;
+                if (ev.type == EV_WHEEL) ted_dlg_wheel(ev.y);
+                if (r && load_image_file(path) == 0) g_dlg = 0; /* there is nothing to save here */
+                else if (r) snprintf(g_status, sizeof(g_status), "Das ist kein lesbares Bild (BMP oder PPM)");
+                dirty = 1;
+                continue;
+            }
+            int cmd = um_event(&g_win, &ev);
+            if (cmd > 0) command(cmd);
+            if (cmd != MB_NONE || ev.type == EV_RESIZE) { dirty = 1; continue; }
             if (ev.type == EV_KEY) {
                 if (ev.key == 27 || ev.key == 'q') { g_running = 0; break; }
-                else if (ev.key == '+' || ev.key == '=') { if (g_zoom < 300) g_zoom += 25; dirty = 1; }
-                else if (ev.key == '-') { if (g_zoom > 25) g_zoom -= 25; dirty = 1; }
-                else if (ev.key == KEY_RIGHT && g_img_cnt > 0) {
-                    g_img_idx = (g_img_idx + 1) % g_img_cnt;
-                    load_image_file(g_paths[g_img_idx]);
-                    dirty = 1;
-                } else if (ev.key == KEY_LEFT && g_img_cnt > 0) {
-                    g_img_idx = (g_img_idx - 1 + g_img_cnt) % g_img_cnt;
-                    load_image_file(g_paths[g_img_idx]);
-                    dirty = 1;
-                }
-            } else if (ev.type == EV_WHEEL) {
-                if (ev.y > 0 && g_zoom < 300) g_zoom += 25;
-                else if (ev.y < 0 && g_zoom > 25) g_zoom -= 25;
+                command(ev.key == '+' || ev.key == '=' ? M_IN : ev.key == '-' ? M_OUT : ev.key == KEY_RIGHT ? M_NEXT : ev.key == KEY_LEFT ? M_PREV : 0);
                 dirty = 1;
-            } else if (ev.type == EV_MOUSE && ev.btn) {
-                static const int32_t bxs[6] = { 10, 82, 178, 248, 318, 380 };
-                static const int32_t bws[6] = { 66, 86,  64,  64,  54,  56 };
-                for (int i = 0; i < 6; ++i) {
-                    if (ev.x >= bxs[i] && ev.x < bxs[i] + bws[i] && ev.y >= 8 && ev.y < 32) {
-                        if (i == 0 && g_img_cnt > 0) {
-                            g_img_idx = (g_img_idx - 1 + g_img_cnt) % g_img_cnt;
-                            load_image_file(g_paths[g_img_idx]);
-                        } else if (i == 1 && g_img_cnt > 0) {
-                            g_img_idx = (g_img_idx + 1) % g_img_cnt;
-                            load_image_file(g_paths[g_img_idx]);
-                        } else if (i == 2 && g_zoom > 25) g_zoom -= 25;
-                        else if (i == 3 && g_zoom < 300) g_zoom += 25;
-                        else if (i == 4) g_zoom = 100;
-                        else if (i == 5) {
-                            g_img_cnt = 0; scan_dir("/home"); scan_dir("/disk");
-                            if (g_img_cnt > 0) { g_img_idx = 0; load_image_file(g_paths[0]); }
-                        }
-                        dirty = 1;
-                    }
-                }
+            } else if (ev.type == EV_WHEEL) {
+                command(ev.y > 0 ? M_IN : M_OUT);
+                dirty = 1;
             }
         }
         if (dirty && g_running) render_ui();

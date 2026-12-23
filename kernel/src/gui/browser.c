@@ -89,11 +89,12 @@ void browser_load_url(BrowserState *b, const char *url)
     
     if (code < 0) {
         ksnprintf(b->raw_html, BROWSER_BUFFER_SIZE,
-                 "<h1>Network Error</h1>"
+                 "<h1>%s</h1>"
                  "<p>Failed to connect to <b>%s</b></p>"
-                 "<p>Error: %d</p>"
+                 "<p>Error %d: %s</p>"
                  "<p><a href=\"file:///ramdisk/welcome.html\">Back to Home</a></p>",
-                 url, code);
+                 (code == NET_HTTP_ERR_CERT || code == NET_HTTP_ERR_DOWNGRADE) ? "Connection Not Secure" : "Network Error",
+                 url, code, net_http_strerror(code));
         b->len = (int)kstrlen(b->raw_html);
         ksnprintf(b->status_msg, sizeof(b->status_msg), "Error %d", code);
     } else {

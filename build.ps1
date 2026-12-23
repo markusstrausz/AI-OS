@@ -89,6 +89,40 @@ foreach ($appName in @("py", "snake", "tetris", "pong", "breakout", "player", "w
     if ($LASTEXITCODE -ne 0) { throw "Userland link failed: $uElf" }
 }
 
+# Web browser: several sources plus embedded fonts
+Write-Host "[AI-OS] Building web browser..."
+$WebDir = Join-Path $Root "user\web"
+$WebObjs = @($LibcObj)
+foreach ($src in (Get-ChildItem $WebDir -Filter "*.c")) {
+    $uObj = Join-Path $UserBuildDir "web_$($src.BaseName).o"
+    & $Clang @UserSseFlags "-I" $WebDir "-I" (Join-Path $WebDir "compat") -c $src.FullName -o $uObj
+    if ($LASTEXITCODE -ne 0) { throw "Browser compile failed: $($src.FullName)" }
+    $WebObjs += $uObj
+}
+# Bundled libraries of the browser: QuickJS, Brotli decoder, math functions of musl
+$TpDir = Join-Path $WebDir "third_party"
+$BrotliDir = Join-Path $TpDir "brotli"
+$TpFlags = @($UserSseFlags | Where-Object { $_ -notmatch "^-W|^-std=" }) + @("-std=gnu11", "-w", "-I", (Join-Path $WebDir "compat"),
+    "-I", $BrotliDir, "-I", (Join-Path $BrotliDir "include"))
+foreach ($src in (Get-ChildItem $TpDir -Recurse -Filter "*.c")) {
+    $uObj = Join-Path $UserBuildDir "tp_$($src.BaseName).o"
+    & $Clang @TpFlags "-I" $src.DirectoryName -c $src.FullName -o $uObj
+    if ($LASTEXITCODE -ne 0) { throw "Browser library compile failed: $($src.FullName)" }
+    $WebObjs += $uObj
+}
+$FontObj = Join-Path $UserBuildDir "web_fontdata.o"
+Push-Location $Root
+try {
+    & $Nasm -f elf64 (Join-Path $WebDir "fonts.asm") -o $FontObj
+    if ($LASTEXITCODE -ne 0) { throw "Browser fonts failed" }
+} finally {
+    Pop-Location
+}
+$WebElf = Join-Path $UserBuildDir "browser.elf"
+& $Lld -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 `
+    -T (Join-Path $Root "user\user.ld") @WebObjs $FontObj -o $WebElf
+if ($LASTEXITCODE -ne 0) { throw "Browser link failed" }
+
 $CFlags = @(
     "--target=x86_64-none-elf",
     "-std=c11",

@@ -1,3 +1,4 @@
+#include "fs/diskguard.h"
 #include "drivers/nvme.h"
 #include "drivers/pci.h"
 #include "drivers/serial.h"
@@ -234,7 +235,7 @@ int nvme_read_sectors(uint64_t lba, uint32_t count, void *buf)
 
 int nvme_write_sectors(uint64_t lba, uint32_t count, const void *buf)
 {
-    if (!g_ready || !buf || count == 0 || g_sec_bytes != 512u) return -1;
+    if (!g_ready || !buf || count == 0 || g_sec_bytes != 512u || !diskguard_allows(lba, count)) return -1;
     const uint8_t *src = (const uint8_t *)buf;
     while (count > 0) {
         uint32_t chunk = (count > 8u) ? 8u : count;

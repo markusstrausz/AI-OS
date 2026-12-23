@@ -27,9 +27,11 @@ void apps_draw_crash(int32_t x, int32_t y, int32_t w, int32_t h, int32_t mx, int
 
 void apps_click_ide(int32_t x, int32_t y, int32_t w, int32_t h, int32_t mx, int32_t my);
 void apps_click_browser(int32_t x, int32_t y, int32_t w, int32_t h, int32_t mx, int32_t my);
-void apps_click_gemini(int32_t x, int32_t y, int32_t w, int32_t h, int32_t mx, int32_t my);
 void apps_click_crash(int32_t x, int32_t y, int32_t w, int32_t h, int32_t mx, int32_t my);
 
 void apps_key_ide(char c);
 void apps_key_browser(char c);
 void apps_key_gemini(char c);
+void apps_drag_ide(int32_t x, int32_t y, int32_t w, int32_t h, int32_t mx, int32_t my, int up);
+void apps_wheel_ide(int32_t wheel);
+void apps_set_open_dir(void (*fn)(const char *dir)); /* File > Open shows this folder */

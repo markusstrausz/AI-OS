@@ -25,6 +25,8 @@ global embedded_calc_elf
 global embedded_calc_elf_size
 global embedded_paint_elf
 global embedded_paint_elf_size
+global embedded_browser_elf
+global embedded_browser_elf_size
 global embedded_viewer_elf
 global embedded_viewer_elf_size
 global embedded_ray3d_elf
@@ -33,6 +35,8 @@ global embedded_studio_elf
 global embedded_studio_elf_size
 global embedded_bootx64_efi
 global embedded_bootx64_efi_size
+global embedded_marinios_logo
+global embedded_marinios_logo_size
 
 align 16
 embedded_hello_elf:
@@ -119,6 +123,13 @@ embedded_paint_elf_size:
     dq embedded_paint_elf_end - embedded_paint_elf
 
 align 16
+embedded_browser_elf:
+    incbin "build/user/browser.elf"
+embedded_browser_elf_end:
+embedded_browser_elf_size:
+    dq embedded_browser_elf_end - embedded_browser_elf
+
+align 16
 embedded_viewer_elf:
     incbin "build/user/viewer.elf"
 embedded_viewer_elf_end:
@@ -145,3 +156,10 @@ embedded_bootx64_efi:
 embedded_bootx64_efi_end:
 embedded_bootx64_efi_size:
     dq embedded_bootx64_efi_end - embedded_bootx64_efi
+
+align 16
+embedded_marinios_logo:
+    incbin "assets/marinios-logo.png"
+embedded_marinios_logo_end:
+embedded_marinios_logo_size:
+    dq embedded_marinios_logo_end - embedded_marinios_logo

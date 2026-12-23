@@ -38,7 +38,15 @@
 #define SYS_NET_RECV    33
 #define SYS_NET_CLOSE   34
 #define SYS_NET_HTTP    35
+#define SYS_STREAM_OPEN  36  /* (host, port | tls << 16) -> id or < 0 */
+#define SYS_STREAM_SEND  37  /* (id, buf, len) */
+#define SYS_STREAM_RECV  38  /* (id, buf, cap | timeout_ms << 32) -> bytes, 0 end, -2 timeout */
+#define SYS_STREAM_CLOSE 39
+#define SYS_NET_STRERROR 40  /* (code, buf, cap) */
 
+#define SYS_TIME         41  /* () -> Unix time in seconds */
+#define SYS_DISK_READY   42  /* () -> 1 if /disk is a mounted drive, 0 if it only lives in RAM */
+#define SYS_WIN_RESIZE  43  /* (handle, w<<16|h, &va) new picture size; (handle, 0, min_w<<16|min_h) = can draw in any size */
 #define SYS_EXIT        60
 
 #define SYS_O_RDONLY    0x000
