@@ -41,6 +41,17 @@ typedef struct __attribute__((packed)) {
     uint64_t p_align;
 } Elf64_Phdr;
 
+typedef struct { int pid; char path[96]; char arg[200]; } ExecInfo;
+static ExecInfo g_exec_info[32];
+static int g_exec_turn = 0;
+
+int elf_exec_info(int pid, const char **path_out, const char **arg_out)
+{
+    for (int i = 0; i < 32; ++i)
+        if (pid > 0 && g_exec_info[i].pid == pid) { *path_out = g_exec_info[i].path; *arg_out = g_exec_info[i].arg; return 0; }
+    return -1;
+}
+
 int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const char **argv)
 {
     const void *raw_data = 0;
@@ -54,7 +65,11 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
     if (*(const uint32_t *)eh->e_ident != ELF_MAGIC
         || eh->e_ident[4] != 2 /* ELFCLASS64 */
         || eh->e_type != ET_EXEC
-        || eh->e_machine != EM_X86_64) {
+        || eh->e_machine != EM_X86_64
+        || eh->e_phentsize < sizeof(Elf64_Phdr)
+        || eh->e_phnum == 0
+        || eh->e_entry == 0
+        || eh->e_entry >= 0x00007FFFFFF00000ULL) {
         serial_printf("[ELF ] Invalid ELF64 executable: %s\n", vfs_path);
         return -2;
     }
@@ -66,13 +81,23 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
     uint64_t mapped_bytes = 0;
 
     for (uint16_t i = 0; i < eh->e_phnum; ++i) {
-        uint64_t ph_off = eh->e_phoff + (uint64_t)i * eh->e_phentsize;
-        if (ph_off + sizeof(Elf64_Phdr) > raw_size)
-            continue;
+        uint64_t ph_span = (uint64_t)i * eh->e_phentsize;
+        if (eh->e_phoff > raw_size || ph_span > raw_size - eh->e_phoff ||
+            raw_size - (eh->e_phoff + ph_span) < sizeof(Elf64_Phdr)) {
+            serial_printf("[ELF ] Truncated program header %u in %s\n", (unsigned)i, vfs_path);
+            vmm_free_user_pml4(user_pml4);
+            return -4;
+        }
+        uint64_t ph_off = eh->e_phoff + ph_span;
         const Elf64_Phdr *ph = (const Elf64_Phdr *)(bytes + ph_off);
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
             continue;
-        if (ph->p_vaddr >= 0x00007FFFFFF00000ULL) {
+        if (ph->p_filesz > ph->p_memsz ||
+            ph->p_vaddr >= 0x00007FFFFFF00000ULL ||
+            ph->p_memsz > 0x00007FFFFFF00000ULL - ph->p_vaddr ||
+            ph->p_offset > raw_size ||
+            ph->p_filesz > raw_size - ph->p_offset) {
+            serial_printf("[ELF ] Invalid PT_LOAD segment %u in %s\n", (unsigned)i, vfs_path);
             vmm_free_user_pml4(user_pml4);
             return -4;
         }
@@ -84,7 +109,8 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
         if (!(ph->p_flags & PF_X)) flags |= VMM_NX;
 
         for (uint64_t va = seg_start; va < seg_end; va += PAGE_SIZE) {
-            uint64_t existing_pa = vmm_virt_to_phys(user_pml4, va, 0);
+            uint64_t existing_flags = 0;
+            uint64_t existing_pa = vmm_virt_to_phys(user_pml4, va, &existing_flags);
             uint64_t pa = existing_pa;
             if (!pa) {
                 pa = pmm_alloc_page();
@@ -94,6 +120,11 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
                     return -5;
                 }
                 mapped_bytes += PAGE_SIZE;
+            } else {
+                uint64_t merged = existing_flags | (flags & VMM_WRITE);
+                if (!(flags & VMM_NX)) merged &= ~VMM_NX;
+                if (merged != existing_flags)
+                    (void)vmm_map_page(user_pml4, va, pa, merged);
             }
             /* Copy overlapping file bytes into physical page via HHDM */
             uint64_t page_end = va + PAGE_SIZE;
@@ -101,17 +132,21 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
             uint64_t file_end   = ph->p_vaddr + ph->p_filesz;
             uint64_t copy_s = (va > file_start) ? va : file_start;
             uint64_t copy_e = (page_end < file_end) ? page_end : file_end;
-            if (copy_e > copy_s && ph->p_offset + (copy_e - ph->p_vaddr) <= raw_size) {
-                kmemcpy((uint8_t *)(uintptr_t)phys_to_virt(pa) + (copy_s - va),
-                        bytes + ph->p_offset + (copy_s - ph->p_vaddr),
-                        (size_t)(copy_e - copy_s));
+            if (copy_e > copy_s) {
+                uint64_t src_off = ph->p_offset + (copy_s - ph->p_vaddr);
+                size_t copy_len = (size_t)(copy_e - copy_s);
+                if (src_off <= raw_size && copy_len <= raw_size - src_off) {
+                    kmemcpy((uint8_t *)(uintptr_t)phys_to_virt(pa) + (copy_s - va),
+                            bytes + src_off,
+                            copy_len);
+                }
             }
         }
     }
 
-    /* Map 64 KiB user stack at 0x00007FFFFFE00000..0x00007FFFFFE10000 */
+    /* Map 256 KiB user stack from 0x00007FFFFFE00000 */
     uint64_t ustack_base = 0x00007FFFFFE00000ULL;
-    uint64_t stack_pages = 16;
+    uint64_t stack_pages = 64;
     for (uint64_t p = 0; p < stack_pages; ++p) {
         uint64_t sp_pa = pmm_alloc_page();
         if (!sp_pa || vmm_map_page(user_pml4, ustack_base + p * PAGE_SIZE, sp_pa,
@@ -132,7 +167,7 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
         for (int i = argc - 1; i >= 0; --i) {
             const char *s = argv[i] ? argv[i] : "";
             size_t slen = kstrlen(s) + 1;
-            if (slen > 256) slen = 256;
+            if (slen > 2048) return (vmm_free_user_pml4(user_pml4), -8);
             user_rsp -= slen;
             copy_to_user(user_pml4, user_rsp, s, slen);
             ptrs[i] = user_rsp;
@@ -156,6 +191,10 @@ int elf_exec_args(const char *vfs_path, const char *proc_name, int argc, const c
         return -7;
     }
     sched_set_mem((uint32_t)pid, 16384ULL + mapped_bytes);
+    ExecInfo *xi = &g_exec_info[g_exec_turn++ & 31];
+    xi->pid = pid;
+    kstrncpy(xi->path, vfs_path, sizeof(xi->path));
+    kstrncpy(xi->arg, argc > 1 && argv && argv[1] ? argv[1] : "", sizeof(xi->arg));
     serial_printf("[ELF ] Launched '%s' (entry=0x%llx, pid=%d, mem=%llu KiB)\n",
                   vfs_path, (unsigned long long)eh->e_entry, pid,
                   (unsigned long long)((16384ULL + mapped_bytes) / 1024ULL));

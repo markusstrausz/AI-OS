@@ -29,6 +29,8 @@ extern const uint8_t embedded_calc_elf[];
 extern const uint64_t embedded_calc_elf_size;
 extern const uint8_t embedded_paint_elf[];
 extern const uint64_t embedded_paint_elf_size;
+extern const uint8_t embedded_browser_elf[];
+extern const uint64_t embedded_browser_elf_size;
 extern const uint8_t embedded_viewer_elf[];
 extern const uint64_t embedded_viewer_elf_size;
 extern const uint8_t embedded_ray3d_elf[];
@@ -38,20 +40,35 @@ extern const uint64_t embedded_studio_elf_size;
 
 static VfsNode *g_root = 0;
 static Spinlock g_vfs_lock = {0};
-static VfsNode  g_disk_list_nodes[VFS_MAX_CHILDREN];
+static VfsNode  g_disk_list_nodes[VFS_LIST_MAX];
 static VfsNode  g_disk_file_node;
-static uint8_t *g_disk_file_buf = 0;
+#define DISK_BUF_RING 4
+static uint8_t *g_disk_file_bufs[DISK_BUF_RING];
+static int      g_disk_buf_idx = 0;
 
-static const char *strip_disk_prefix(const char *path)
+static volatile uint32_t g_vfs_changes = 0;
+
+/* Which mounted FAT32 volume a path lies on (-1 = in memory), and the path inside it */
+static int vol_path(const char *path, const char **rel)
 {
-    if (!path)
-        return 0;
-    if (kstrcmp(path, "/disk") == 0 || kstrcmp(path, "/disk/") == 0)
-        return "/";
-    if (kstrncmp(path, "/disk/", 6) == 0)
-        return path + 5;
-    return 0;
+    static const struct { const char *at; int vol; } mounts[] = {
+        { "/disk", -1 }, { "/usb", 1 }, { "/usb2", 2 }, { "/usb3", 3 }, { "/intern", 0 }
+    };
+    *rel = 0;
+    if (!path) return -1;
+    for (int i = 0; i < 5; ++i) {
+        size_t n = kstrlen(mounts[i].at);
+        if (kstrncmp(path, mounts[i].at, n) != 0 || (path[n] != '\0' && path[n] != '/')) continue;
+        int vol = mounts[i].vol < 0 ? fat32_disk_volume() : mounts[i].vol;
+        if (!fat32v_is_mounted(vol) || (i == 4 && fat32_disk_volume() == 0)) return -1;
+        *rel = path[n] ? path + n : "/";
+        return vol;
+    }
+    return -1;
 }
+
+uint32_t vfs_memory_changes(void) { return g_vfs_changes; }
+uint32_t vfs_change_count(void) { return g_vfs_changes + fat32_change_count(); }
 
 static VfsNode *alloc_node(const char *name, VfsType type, VfsNode *parent)
 {
@@ -60,6 +77,9 @@ static VfsNode *alloc_node(const char *name, VfsType type, VfsNode *parent)
         return 0;
     kstrncpy(n->name, name, sizeof(n->name));
     n->type   = type;
+    n->mode   = (type == VFS_DIR) ? 0755u : 0644u;
+    n->uid    = 0;
+    n->gid    = 0;
     n->parent = parent;
     return n;
 }
@@ -152,11 +172,13 @@ VfsNode *vfs_resolve(const char *path)
 
 VfsNode *vfs_mkdir(const char *path)
 {
-    const char *disk_rel = strip_disk_prefix(path);
-    if (disk_rel && fat32_is_mounted()) {
+    g_vfs_changes++;
+    const char *disk_rel;
+    int vol = vol_path(path, &disk_rel);
+    if (vol >= 0) {
         if (kstrcmp(disk_rel, "/") == 0)
             return vfs_resolve("/disk");
-        if (fat32_mkdir(disk_rel) == 0)
+        if (fat32v_mkdir(vol, disk_rel) == 0)
             return vfs_resolve("/disk");
         return 0;
     }
@@ -179,11 +201,15 @@ VfsNode *vfs_mkdir(const char *path)
     return dir;
 }
 
-VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
+static VfsNode *create_file(const char *path, const void *data, size_t size, int exclusive)
 {
-    const char *disk_rel = strip_disk_prefix(path);
-    if (disk_rel && fat32_is_mounted()) {
-        if (fat32_write_file(disk_rel, data, size) == 0) {
+    g_vfs_changes++;
+    const char *disk_rel;
+    int vol = vol_path(path, &disk_rel);
+    if (vol >= 0) {
+        int rc = exclusive ? fat32v_create_file(vol, disk_rel, data, size)
+                           : fat32v_write_file(vol, disk_rel, data, size);
+        if (rc == 0) {
             g_disk_file_node.type = VFS_FILE;
             g_disk_file_node.size = size;
             return &g_disk_file_node;
@@ -193,10 +219,24 @@ VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
     uint64_t f = spinlock_acquire(&g_vfs_lock);
     VfsNode *existing = vfs_resolve(path);
     if (existing) {
-        spinlock_release(&g_vfs_lock, f);
-        if (existing->type != VFS_FILE)
+        if (exclusive || existing->type != VFS_FILE || size == (size_t)-1) {
+            spinlock_release(&g_vfs_lock, f);
             return 0;
-        vfs_write_file(path, data, size);
+        }
+        uint8_t *buf = (uint8_t *)kmalloc(size + 1);
+        if (!buf) {
+            spinlock_release(&g_vfs_lock, f);
+            return 0;
+        }
+        if (size > 0 && data)
+            kmemcpy(buf, data, size);
+        buf[size] = '\0';
+        if (existing->data)
+            kfree(existing->data);
+        existing->data     = buf;
+        existing->size     = size;
+        existing->capacity = size + 1;
+        spinlock_release(&g_vfs_lock, f);
         return existing;
     }
     VfsNode *parent = 0;
@@ -211,24 +251,44 @@ VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
         return 0;
     }
     if (size > 0 && data) {
-        file->data = (uint8_t *)kmalloc(size + 1);
-        if (file->data) {
-            kmemcpy(file->data, data, size);
-            file->data[size] = '\0';
-            file->size = size;
-            file->capacity = size + 1;
+        if (size == (size_t)-1) {
+            kfree(file);
+            spinlock_release(&g_vfs_lock, f);
+            return 0;
         }
+        file->data = (uint8_t *)kmalloc(size + 1);
+        if (!file->data) {
+            kfree(file);
+            spinlock_release(&g_vfs_lock, f);
+            return 0;
+        }
+        kmemcpy(file->data, data, size);
+        file->data[size] = '\0';
+        file->size = size;
+        file->capacity = size + 1;
     }
     parent->children[parent->child_count++] = file;
     spinlock_release(&g_vfs_lock, f);
     return file;
 }
 
+VfsNode *vfs_create_file(const char *path, const void *data, size_t size)
+{
+    return create_file(path, data, size, 0);
+}
+
+int vfs_write_new_file(const char *path, const void *data, size_t size)
+{
+    return create_file(path, data, size, 1) ? 0 : -1;
+}
+
 int vfs_write_file(const char *path, const void *data, size_t size)
 {
-    const char *disk_rel = strip_disk_prefix(path);
-    if (disk_rel && fat32_is_mounted()) {
-        return fat32_write_file(disk_rel, data, size);
+    g_vfs_changes++;
+    const char *disk_rel;
+    int vol = vol_path(path, &disk_rel);
+    if (vol >= 0) {
+        return fat32v_write_file(vol, disk_rel, data, size);
     }
     uint64_t f = spinlock_acquire(&g_vfs_lock);
     VfsNode *file = vfs_resolve(path);
@@ -236,7 +296,7 @@ int vfs_write_file(const char *path, const void *data, size_t size)
         spinlock_release(&g_vfs_lock, f);
         return vfs_create_file(path, data, size) ? 0 : -1;
     }
-    if (file->type != VFS_FILE) {
+    if (file->type != VFS_FILE || size == (size_t)-1) {
         spinlock_release(&g_vfs_lock, f);
         return -1;
     }
@@ -259,17 +319,22 @@ int vfs_write_file(const char *path, const void *data, size_t size)
 
 int vfs_read_file(const char *path, const void **data_out, size_t *size_out)
 {
-    const char *disk_rel = strip_disk_prefix(path);
-    if (disk_rel && fat32_is_mounted()) {
+    const char *disk_rel;
+    int vol = vol_path(path, &disk_rel);
+    if (vol >= 0) {
         uint8_t *buf = 0;
         size_t sz = 0;
-        if (fat32_read_file(disk_rel, &buf, &sz) != 0)
+        if (fat32v_read_file(vol, disk_rel, &buf, &sz) != 0)
             return -1;
-        if (g_disk_file_buf)
-            kfree(g_disk_file_buf);
-        g_disk_file_buf = buf;
-        if (data_out) *data_out = g_disk_file_buf;
+        uint64_t f = spinlock_acquire(&g_vfs_lock);
+        int slot = g_disk_buf_idx;
+        g_disk_buf_idx = (g_disk_buf_idx + 1) % DISK_BUF_RING;
+        if (g_disk_file_bufs[slot])
+            kfree(g_disk_file_bufs[slot]);
+        g_disk_file_bufs[slot] = buf;
+        if (data_out) *data_out = g_disk_file_bufs[slot];
         if (size_out) *size_out = sz;
+        spinlock_release(&g_vfs_lock, f);
         return 0;
     }
     uint64_t f = spinlock_acquire(&g_vfs_lock);
@@ -286,11 +351,12 @@ int vfs_read_file(const char *path, const void **data_out, size_t *size_out)
 
 int vfs_stat(const char *path, VfsType *type_out, size_t *size_out)
 {
-    const char *disk_rel = strip_disk_prefix(path);
-    if (disk_rel && fat32_is_mounted()) {
+    const char *disk_rel;
+    int vol = vol_path(path, &disk_rel);
+    if (vol >= 0) {
         int is_dir = 0;
         size_t sz = 0;
-        if (fat32_stat(disk_rel, &is_dir, &sz) != 0)
+        if (fat32v_stat(vol, disk_rel, &is_dir, &sz) != 0)
             return -1;
         if (type_out) *type_out = is_dir ? VFS_DIR : VFS_FILE;
         if (size_out) *size_out = sz;
@@ -310,20 +376,29 @@ int vfs_stat(const char *path, VfsType *type_out, size_t *size_out)
 
 int vfs_list(const char *dir_path, VfsNode **out_nodes, int max_out)
 {
-    const char *disk_rel = strip_disk_prefix(dir_path);
-    if (disk_rel && fat32_is_mounted()) {
-        Fat32DirItem items[VFS_MAX_CHILDREN];
-        int cap = (max_out < VFS_MAX_CHILDREN) ? max_out : VFS_MAX_CHILDREN;
-        int n = fat32_list(disk_rel, items, cap);
-        if (n < 0)
+    const char *disk_rel;
+    int vol = vol_path(dir_path, &disk_rel);
+    if (vol >= 0) {
+        int cap = (max_out < VFS_LIST_MAX) ? max_out : VFS_LIST_MAX;
+        if (cap <= 0) return -1;
+        Fat32DirItem *items = (Fat32DirItem *)kmalloc((size_t)cap * sizeof(Fat32DirItem));
+        if (!items) return -1;
+        int n = fat32v_list(vol, disk_rel, items, cap);
+        if (n < 0) {
+            kfree(items);
             return -1;
+        }
+        uint64_t f = spinlock_acquire(&g_vfs_lock);
         for (int i = 0; i < n; ++i) {
             kmemset(&g_disk_list_nodes[i], 0, sizeof(VfsNode));
             kstrncpy(g_disk_list_nodes[i].name, items[i].name, VFS_MAX_NAME);
             g_disk_list_nodes[i].type = items[i].is_dir ? VFS_DIR : VFS_FILE;
+            g_disk_list_nodes[i].mode = items[i].is_dir ? 0755u : 0644u;
             g_disk_list_nodes[i].size = items[i].size;
             out_nodes[i] = &g_disk_list_nodes[i];
         }
+        spinlock_release(&g_vfs_lock, f);
+        kfree(items);
         return n;
     }
     uint64_t f = spinlock_acquire(&g_vfs_lock);
@@ -339,11 +414,48 @@ int vfs_list(const char *dir_path, VfsNode **out_nodes, int max_out)
     return count;
 }
 
+int vfs_list_copy(const char *dir_path, VfsItem *out, int max_out)
+{
+    const char *disk_rel;
+    int vol = vol_path(dir_path, &disk_rel);
+    if (max_out <= 0) return -1;
+    if (vol >= 0) {
+        Fat32DirItem *items = (Fat32DirItem *)kmalloc((size_t)max_out * sizeof(Fat32DirItem));
+        if (!items) return -1;
+        int n = fat32v_list(vol, disk_rel, items, max_out);
+        for (int i = 0; i < n; ++i) {
+            if (kstrlen(items[i].name) >= sizeof(out[i].name)) {
+                kfree(items);
+                return -1;
+            }
+            kstrncpy(out[i].name, items[i].name, sizeof(out[i].name));
+            out[i].type = items[i].is_dir ? VFS_DIR : VFS_FILE;
+            out[i].size = items[i].size;
+        }
+        kfree(items);
+        return n;
+    }
+    uint64_t f = spinlock_acquire(&g_vfs_lock);
+    VfsNode *dir = vfs_resolve(dir_path);
+    int n = -1;
+    if (dir && dir->type == VFS_DIR) {
+        for (n = 0; n < dir->child_count && n < max_out; ++n) {
+            kstrncpy(out[n].name, dir->children[n]->name, sizeof(out[n].name));
+            out[n].type = dir->children[n]->type;
+            out[n].size = dir->children[n]->size;
+        }
+    }
+    spinlock_release(&g_vfs_lock, f);
+    return n;
+}
+
 int vfs_delete(const char *path)
 {
-    const char *disk_rel = strip_disk_prefix(path);
-    if (disk_rel && fat32_is_mounted()) {
-        return fat32_delete(disk_rel);
+    g_vfs_changes++;
+    const char *disk_rel;
+    int vol = vol_path(path, &disk_rel);
+    if (vol >= 0) {
+        return fat32v_delete(vol, disk_rel);
     }
     uint64_t f = spinlock_acquire(&g_vfs_lock);
     VfsNode *node = vfs_resolve(path);
@@ -352,6 +464,10 @@ int vfs_delete(const char *path)
         return -1;
     }
     VfsNode *parent = node->parent;
+    if (!parent) {
+        spinlock_release(&g_vfs_lock, f);
+        return -1;
+    }
     for (int i = 0; i < parent->child_count; ++i) {
         if (parent->children[i] == node) {
             for (int j = i; j + 1 < parent->child_count; ++j)
@@ -440,7 +556,7 @@ void vfs_init(void)
         "<li>Gib oben eine <b>https://...</b> oder <b>http://127.0.0.1:8080/</b> URL ein!</li>\n"
         "<li>Lokale Dateien: <a href=\"file:///ramdisk/live-ram-info.txt\">Live-RAM Info</a> | "
         "<a href=\"file:///home/hello_dev.c\">hello_dev.c</a></li>\n"
-        "<p>Netzwerkstack: e1000/RTL8139, DHCP, DNS, NTP, TCP, TLS 1.2 &amp; httpd.</p>\n"
+        "<p>Netzwerkstack: e1000/RTL8139, DHCP, DNS, NTP, TCP, TLS 1.3 &amp; httpd.</p>\n"
         "</body></html>\n";
     vfs_create_file("/home/welcome.html", start_html, kstrlen(start_html));
 
@@ -537,6 +653,8 @@ void vfs_init(void)
         vfs_create_file("/bin/calc.elf", embedded_calc_elf, (size_t)embedded_calc_elf_size);
     if (embedded_paint_elf_size > 0)
         vfs_create_file("/bin/paint.elf", embedded_paint_elf, (size_t)embedded_paint_elf_size);
+    if (embedded_browser_elf_size > 0)
+        vfs_create_file("/bin/browser.elf", embedded_browser_elf, (size_t)embedded_browser_elf_size);
     if (embedded_viewer_elf_size > 0)
         vfs_create_file("/bin/viewer.elf", embedded_viewer_elf, (size_t)embedded_viewer_elf_size);
     if (embedded_ray3d_elf_size > 0)

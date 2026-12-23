@@ -84,8 +84,9 @@ def main():
     src_dir = os.path.abspath(sys.argv[1])
     out_img = os.path.abspath(sys.argv[2])
 
-    # 40 MiB image with 1 sector/cluster -> ~80k clusters (valid FAT32!)
-    total_mib = 40
+    # 64 MiB image with 1 sector/cluster -> ~128k clusters (valid FAT32); the free part
+    # holds the saved state of the system and downloads
+    total_mib = 64
     total_sectors = (total_mib * 1024 * 1024) // SECTOR_SIZE
     part_sectors = total_sectors - PART_LBA
     spc = 1
@@ -109,6 +110,7 @@ def main():
     struct.pack_into("<BBBBBBBBII", mbr, 446,
                      0x80, 0xFE, 0xFF, 0xFF, 0x0C, 0xFE, 0xFF, 0xFF,
                      PART_LBA, part_sectors)
+    mbr[440:444] = os.urandom(4)  # disk id: tells the boot stick from other sticks
     mbr[510] = 0x55
     mbr[511] = 0xAA
     write_sector(0, mbr)

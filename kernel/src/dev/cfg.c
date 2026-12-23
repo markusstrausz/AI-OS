@@ -62,7 +62,7 @@ void cfg_load(OsConfig *out)
 
 int cfg_save(const OsConfig *cfg)
 {
-    if (!cfg || !fat32_is_mounted()) return -1;
+    if (!cfg || !fat32v_writable(fat32_disk_volume())) return -1;
     char buf[160];
     ksnprintf(buf, sizeof(buf),
               "theme=%d\nkeymap=%s\nwidth=%u\nheight=%u\n",

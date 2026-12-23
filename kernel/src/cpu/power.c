@@ -4,8 +4,20 @@
 #include "drivers/io.h"
 #include "drivers/serial.h"
 
+static void (*g_before_off)(void) = 0;
+
+void power_set_hook(void (*fn)(void)) { g_before_off = fn; }
+
+static void before_off(void)
+{
+    void (*fn)(void) = g_before_off;
+    g_before_off = 0; /* not again if something goes wrong in there */
+    if (fn) fn();
+}
+
 void sys_reboot(void)
 {
+    before_off();
     serial_puts("[PWR ] Rebooting system...\n");
     __asm__ volatile("cli");
 
@@ -37,6 +49,7 @@ void sys_reboot(void)
 
 void sys_shutdown(void)
 {
+    before_off();
     serial_puts("[PWR ] Shutting down system...\n");
     __asm__ volatile("cli");
 

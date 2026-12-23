@@ -79,12 +79,16 @@ int gemini_ask(const char *prompt, const char *code_ctx_opt, char *reply_out, si
 
     static char payload[4096];
     size_t pos = 0;
-    const char *prefix = "{\"api_key\":\"";
+    const char *prefix;
+    if (g_api_key[0] != '\0') {
+        prefix = "{\"api_key\":\"";
+        while (*prefix && pos + 1 < sizeof(payload)) payload[pos++] = *prefix++;
+        pos = append_json_escaped(payload, sizeof(payload), pos, g_api_key);
+        prefix = "\",\"contents\":[{\"parts\":[{\"text\":\"";
+    } else {
+        prefix = "{\"contents\":[{\"parts\":[{\"text\":\"";
+    }
     while (*prefix && pos + 1 < sizeof(payload)) payload[pos++] = *prefix++;
-    pos = append_json_escaped(payload, sizeof(payload), pos, g_api_key);
-
-    const char *mid = "\",\"contents\":[{\"parts\":[{\"text\":\"";
-    while (*mid && pos + 1 < sizeof(payload)) payload[pos++] = *mid++;
     pos = append_json_escaped(payload, sizeof(payload), pos, prompt);
 
     if (code_ctx_opt && code_ctx_opt[0]) {
@@ -110,8 +114,8 @@ int gemini_ask(const char *prompt, const char *code_ctx_opt, char *reply_out, si
     int code = net_http_post(target, "application/json", payload, pos, resp, sizeof(resp), &rlen);
     if (code < 0) {
         ksnprintf(reply_out, reply_cap,
-                  "Connection error (%d) to %s.\nStart host bridge: python tools/gemini_bridge.py",
-                  code, g_endpoint);
+                  "Connection error (%d: %s) to %s.\nStart host bridge: python tools/gemini_bridge.py",
+                  code, net_http_strerror(code), target == g_endpoint ? g_endpoint : "googleapis.com");
         return code;
     }
 

@@ -12,7 +12,7 @@
 #include "../mm/vmm.h"
 #include <stdarg.h>
 
-#define CURSOR_W 12
+#define CURSOR_W 16
 #define CURSOR_H 16
 
 static struct limine_framebuffer *g_fb = 0;
@@ -47,8 +47,11 @@ static int32_t  g_cur_lfb_x = 0;
 static int32_t  g_cur_lfb_y = 0;
 static uint32_t g_cur_scene_save[CURSOR_H][CURSOR_W];
 
+static int      g_clip_on = 0;
+static int32_t  g_clip_x0 = 0, g_clip_y0 = 0, g_clip_x1 = 0, g_clip_y1 = 0;
+
 /* 0 = transparent, 1 = dark outline, 2 = white fill */
-static const uint8_t mouse_sprite[CURSOR_H][CURSOR_W] = {
+static const uint8_t arrow_sprite[CURSOR_H][12] = {
     {1,0,0,0,0,0,0,0,0,0,0,0},
     {1,1,0,0,0,0,0,0,0,0,0,0},
     {1,2,1,0,0,0,0,0,0,0,0,0},
@@ -66,6 +69,40 @@ static const uint8_t mouse_sprite[CURSOR_H][CURSOR_W] = {
     {1,0,0,0,0,1,2,1,0,0,0,0},
     {0,0,0,0,0,0,1,0,0,0,0,0}
 };
+
+static uint8_t g_sprites[5][CURSOR_H][CURSOR_W];
+static int g_sprites_ready = 0, g_cursor_kind = 0;
+
+static int double_arrow(int kind, int r, int c) /* the white part */
+{
+    if (r < 2 || c < 2 || r > 13 || c > 13) return 0;
+    if (kind == 2) { int t = r; r = c; c = t; }
+    if (kind == 4) c = 15 - c;
+    if (kind <= 2) {
+        int d = r > 7 ? r - 7 : 7 - r, e = c <= 7 ? c - 2 : 13 - c;
+        return d == 0 || (e <= 3 && d <= e);
+    }
+    return r == c || (r + c <= 8) || (r + c >= 22);
+}
+
+static void build_sprites(void)
+{
+    for (int r = 0; r < CURSOR_H; ++r)
+        for (int c = 0; c < 12; ++c) g_sprites[0][r][c] = arrow_sprite[r][c];
+    for (int k = 1; k < 5; ++k)
+        for (int r = 0; r < CURSOR_H; ++r)
+            for (int c = 0; c < CURSOR_W; ++c) {
+                int v = double_arrow(k, r, c) ? 2 : 0;
+                for (int d = 0; d < 9 && !v; ++d)
+                    if (double_arrow(k, r + d / 3 - 1, c + d % 3 - 1)) v = 1;
+                g_sprites[k][r][c] = (uint8_t)v;
+            }
+    g_sprites_ready = 1;
+}
+
+#define mouse_sprite g_sprites[g_cursor_kind]
+
+void fb_set_cursor(int kind) { g_cursor_kind = kind >= 0 && kind < 5 ? kind : 0; }
 
 static inline uint32_t encode_color(uint32_t argb)
 {
@@ -99,8 +136,35 @@ static inline void put_pixel_raw(uint32_t x, uint32_t y, uint32_t encoded)
 {
     if (!g_fb || x >= g_fb->width || y >= g_fb->height)
         return;
+    if (g_clip_on) {
+        int32_t ix = (int32_t)x, iy = (int32_t)y;
+        if (ix < g_clip_x0 || ix >= g_clip_x1 || iy < g_clip_y0 || iy >= g_clip_y1)
+            return;
+    }
     volatile uint32_t *row = (volatile uint32_t *)(draw_target() + (size_t)y * g_fb->pitch);
     row[x] = encoded;
+}
+
+void fb_set_clip(int32_t x, int32_t y, int32_t w, int32_t h)
+{
+    if (!g_fb || w <= 0 || h <= 0) {
+        g_clip_on = 1;
+        g_clip_x0 = 0; g_clip_y0 = 0; g_clip_x1 = 0; g_clip_y1 = 0;
+        return;
+    }
+    int32_t x0 = (x < 0) ? 0 : x;
+    int32_t y0 = (y < 0) ? 0 : y;
+    int32_t x1 = (x + w > (int32_t)g_fb->width)  ? (int32_t)g_fb->width  : (x + w);
+    int32_t y1 = (y + h > (int32_t)g_fb->height) ? (int32_t)g_fb->height : (y + h);
+    if (x1 < x0) x1 = x0;
+    if (y1 < y0) y1 = y0;
+    g_clip_x0 = x0; g_clip_y0 = y0; g_clip_x1 = x1; g_clip_y1 = y1;
+    g_clip_on = 1;
+}
+
+void fb_clear_clip(void)
+{
+    g_clip_on = 0;
 }
 
 int fb_enable_backbuffer(void)
@@ -303,6 +367,8 @@ void fb_present_with_cursor(int32_t mx, int32_t my)
 {
     if (!g_fb || !g_backbuf)
         return;
+    if (!g_sprites_ready) build_sprites();
+    if (g_cursor_kind) { mx -= 7; my -= 7; } /* the arrows point from their middle */
     uint32_t outline = encode_color(0xFF000000);
     uint32_t fill    = encode_color(0xFFFFFFFF);
     for (int r = 0; r < CURSOR_H; ++r) {
@@ -337,6 +403,8 @@ void fb_present_cursor_move(int32_t mx, int32_t my)
         fb_present_with_cursor(mx, my);
         return;
     }
+    if (!g_sprites_ready) build_sprites();
+    if (g_cursor_kind) { mx -= 7; my -= 7; } /* the arrows point from their middle */
     if (g_cur_lfb_x == mx && g_cur_lfb_y == my)
         return;
 
@@ -434,17 +502,23 @@ void fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb)
 {
     if (!g_fb || w == 0 || h == 0)
         return;
-    uint32_t enc = encode_color(rgb);
-    uint32_t x_end = x + w;
-    uint32_t y_end = y + h;
-    if (x >= g_fb->width || y >= g_fb->height)
+    int32_t x0 = (int32_t)x, y0 = (int32_t)y;
+    int32_t x1 = x0 + (int32_t)w, y1 = y0 + (int32_t)h;
+    int32_t bx0 = g_clip_on ? g_clip_x0 : 0;
+    int32_t by0 = g_clip_on ? g_clip_y0 : 0;
+    int32_t bx1 = g_clip_on ? g_clip_x1 : (int32_t)g_fb->width;
+    int32_t by1 = g_clip_on ? g_clip_y1 : (int32_t)g_fb->height;
+    if (x0 < bx0) x0 = bx0;
+    if (y0 < by0) y0 = by0;
+    if (x1 > bx1) x1 = bx1;
+    if (y1 > by1) y1 = by1;
+    if (x0 >= x1 || y0 >= y1)
         return;
-    if (x_end > g_fb->width)  x_end = (uint32_t)g_fb->width;
-    if (y_end > g_fb->height) y_end = (uint32_t)g_fb->height;
-    uint32_t cw = x_end - x;
+    uint32_t enc = encode_color(rgb);
+    uint32_t cw = (uint32_t)(x1 - x0);
     uint8_t *base = draw_target();
-    for (uint32_t py = y; py < y_end; ++py) {
-        uint32_t *row = (uint32_t *)(base + (size_t)py * g_fb->pitch) + x;
+    for (int32_t py = y0; py < y1; ++py) {
+        uint32_t *row = (uint32_t *)(base + (size_t)py * g_fb->pitch) + x0;
         size_t cnt = cw;
         __asm__ volatile("rep stosl" : "+D"(row), "+c"(cnt) : "a"(enc) : "memory");
     }
@@ -461,9 +535,13 @@ static inline uint32_t blend_rgb(uint32_t dst_rgb, uint32_t src_rgb, uint8_t alp
 
 static void fill_span_alpha(uint8_t *base, int32_t y, int32_t x0, int32_t x1, uint32_t rgb, uint8_t alpha)
 {
-    if (y < 0 || y >= (int32_t)g_fb->height) return;
-    if (x0 < 0) x0 = 0;
-    if (x1 > (int32_t)g_fb->width) x1 = (int32_t)g_fb->width;
+    int32_t bx0 = g_clip_on ? g_clip_x0 : 0;
+    int32_t by0 = g_clip_on ? g_clip_y0 : 0;
+    int32_t bx1 = g_clip_on ? g_clip_x1 : (int32_t)g_fb->width;
+    int32_t by1 = g_clip_on ? g_clip_y1 : (int32_t)g_fb->height;
+    if (y < by0 || y >= by1) return;
+    if (x0 < bx0) x0 = bx0;
+    if (x1 > bx1) x1 = bx1;
     if (x0 >= x1) return;
     uint32_t *row = (uint32_t *)(base + (size_t)y * g_fb->pitch);
     if (alpha == 255) {
@@ -701,6 +779,32 @@ void fb_blit_xrgb(int32_t dx, int32_t dy, int32_t w, int32_t h, const uint32_t *
     }
 }
 
+/* Shows a picture of sw x sh pixels in dw x dh pixels, cut to the clip area and screen */
+void fb_blit_scaled(int32_t dx, int32_t dy, int32_t dw, int32_t dh, const uint32_t *src, int32_t sw, int32_t sh)
+{
+    if (!g_fb || !src || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    int32_t x0 = dx < 0 ? 0 : dx, y0 = dy < 0 ? 0 : dy, x1 = dx + dw, y1 = dy + dh;
+    if (x1 > (int32_t)g_fb->width)  x1 = (int32_t)g_fb->width;
+    if (y1 > (int32_t)g_fb->height) y1 = (int32_t)g_fb->height;
+    int fast = (g_fb->red_mask_shift == 16 && g_fb->green_mask_shift == 8 && g_fb->blue_mask_shift == 0);
+    uint8_t *base = draw_target();
+    uint32_t step = (uint32_t)(((uint64_t)sw << 16) / (uint32_t)dw);
+    for (int32_t y = y0; y < y1; ++y) {
+        uint32_t *dst = (uint32_t *)(base + (size_t)y * g_fb->pitch);
+        const uint32_t *row = src + (size_t)((int64_t)(y - dy) * sh / dh) * (size_t)sw;
+        uint32_t fx = (uint32_t)(x0 - dx) * step;
+        for (int32_t x = x0; x < x1; ++x, fx += step)
+            dst[x] = fast ? row[fx >> 16] : encode_color(row[fx >> 16]);
+    }
+}
+
+/* Part of a picture: w x h pixels from its upper left corner */
+void fb_blit_part(int32_t dx, int32_t dy, int32_t w, int32_t h, const uint32_t *src, int32_t stride)
+{
+    if (!src) return;
+    for (int32_t y = 0; y < h; ++y) fb_blit_xrgb(dx, dy + y, w, 1, src + (size_t)y * (size_t)stride);
+}
+
 void fb_draw_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb)
 {
     if (!g_fb || w == 0 || h == 0)
@@ -781,10 +885,7 @@ static void draw_glyph_scaled(uint32_t px0, uint32_t py0, char ch,
 {
     if (!g_fb)
         return;
-    unsigned char uc = (unsigned char)ch;
-    if (uc < 0x20 || uc > 0x7E)
-        uc = '?';
-    const uint8_t *glyph = font8x8_basic[uc - 0x20];
+    const uint8_t *glyph = font8x8_glyph((uint8_t)ch);
     uint32_t fg = encode_color(fg_rgb);
     uint32_t bg = encode_color(bg_rgb);
 
@@ -817,9 +918,16 @@ void fb_draw_text_scaled(uint32_t px, uint32_t py, uint32_t fg_rgb, uint32_t bg_
     if (!g_fb || !str || scale == 0)
         return;
     uint32_t step = 8 * scale;
-    while (*str && px + step <= g_fb->width) {
-        draw_glyph_scaled(px, py, *str++, fg_rgb, bg_rgb, transparent_bg, scale);
-        px += step;
+    int32_t x0 = (int32_t)px, y0 = (int32_t)py;
+    int32_t max_x = g_clip_on ? g_clip_x1 : (int32_t)g_fb->width;
+    if (g_clip_on && (y0 + (int32_t)step <= g_clip_y0 || y0 >= g_clip_y1))
+        return;
+    while (*str) {
+        if (x0 + (int32_t)step > max_x) break;
+        char ch = (char)font8x8_next(&str);
+        if (!g_clip_on || x0 >= g_clip_x0)
+            draw_glyph_scaled((uint32_t)x0, (uint32_t)y0, ch, fg_rgb, bg_rgb, transparent_bg, scale);
+        x0 += (int32_t)step;
     }
 }
 

@@ -7,6 +7,7 @@
 
 static PciDevice g_pci_devs[PCI_MAX_DEVICES];
 static int g_pci_count = 0;
+static int g_pci_dropped = 0;
 
 uint32_t pci_cfg_read32(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset)
 {
@@ -47,8 +48,10 @@ void pci_cfg_write16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, ui
 
 static void record_func(uint8_t bus, uint8_t slot, uint8_t func, uint32_t id_reg)
 {
-    if (g_pci_count >= PCI_MAX_DEVICES)
+    if (g_pci_count >= PCI_MAX_DEVICES) {
+        ++g_pci_dropped;
         return;
+    }
 
     uint32_t class_reg = pci_cfg_read32(bus, slot, func, 0x08);
     uint32_t hdr_reg   = pci_cfg_read32(bus, slot, func, 0x0C);
@@ -70,26 +73,30 @@ static void record_func(uint8_t bus, uint8_t slot, uint8_t func, uint32_t id_reg
 void pci_scan(void)
 {
     g_pci_count = 0;
+    g_pci_dropped = 0;
 
-    for (uint8_t bus = 0; bus < 8; ++bus) {
+    for (uint16_t bus = 0; bus < 256; ++bus) {
         for (uint8_t slot = 0; slot < 32; ++slot) {
-            uint32_t id0 = pci_cfg_read32(bus, slot, 0, 0x00);
+            uint32_t id0 = pci_cfg_read32((uint8_t)bus, slot, 0, 0x00);
             if ((id0 & 0xFFFFu) == 0xFFFFu)
                 continue;
 
-            record_func(bus, slot, 0, id0);
-            uint32_t hdr0 = pci_cfg_read32(bus, slot, 0, 0x0C);
+            record_func((uint8_t)bus, slot, 0, id0);
+            uint32_t hdr0 = pci_cfg_read32((uint8_t)bus, slot, 0, 0x0C);
             if ((hdr0 >> 16) & 0x80u) {
                 for (uint8_t func = 1; func < 8; ++func) {
-                    uint32_t idf = pci_cfg_read32(bus, slot, func, 0x00);
+                    uint32_t idf = pci_cfg_read32((uint8_t)bus, slot, func, 0x00);
                     if ((idf & 0xFFFFu) != 0xFFFFu)
-                        record_func(bus, slot, func, idf);
+                        record_func((uint8_t)bus, slot, func, idf);
                 }
             }
         }
     }
 
-    serial_printf("[PCI ] Detected %d PCI function(s)\n", g_pci_count);
+    serial_printf("[PCI ] Detected %d PCI function(s), highest bus %u\n", g_pci_count,
+                  g_pci_count ? (unsigned)g_pci_devs[g_pci_count - 1].bus : 0u);
+    if (g_pci_dropped)
+        serial_printf("[PCI ] WARNING: device table full, %d function(s) ignored\n", g_pci_dropped);
 }
 
 int pci_device_count(void)

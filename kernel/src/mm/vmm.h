@@ -31,6 +31,7 @@ uint64_t vmm_create_user_pml4(void);
 void     vmm_free_user_pml4(uint64_t pml4_phys);
 void     vmm_switch_pml4(uint64_t pml4_phys);
 int      vmm_nx_enabled(void);
+void     vmm_enable_nx_on_ap(void);
 
 int vmm_check_user_range(uint64_t pml4_phys, uint64_t user_va, size_t len, int require_write);
 int copy_from_user(uint64_t pml4_phys, void *dst, uint64_t user_va, size_t len);

@@ -4,6 +4,7 @@ section .text
 extern isr_handler
 global isr_stub_table
 global isr_stub_128
+global isr_stub_255
 global syscall_msr_entry
 
 %macro ISR_NOERR 1
@@ -27,6 +28,7 @@ irq_stub_%1:
 %endmacro
 
 isr_common:
+    cld
     push rax
     push rbx
     push rcx
@@ -123,11 +125,15 @@ ISR_NOERR 48
 ; Vector 49: AP LAPIC timer tick
 ISR_NOERR 49
 
+; LAPIC spurious interrupt
+ISR_NOERR 255
+
 ; Vector 128: User syscall (int 0x80)
 ISR_NOERR 128
 
 ; Fast x86-64 SYSCALL/SYSRET entry (IF=0 on entry via IA32_FMASK)
 syscall_msr_entry:
+    cld
     swapgs
     mov [gs:8], rsp
     mov rsp, [gs:0]

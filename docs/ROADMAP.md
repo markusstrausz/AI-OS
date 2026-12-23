@@ -18,11 +18,27 @@ Da QEMU keine physische 802.11-PCIe-Hardware emuliert und reale WLAN-Karten hers
    - Gezielter PCIe-Treiber für einen definierten Ziel-Chipsatz (entsprechend den konkreten PCI Vendor/Device-IDs der Zielhardware, z. B. Intel `iwlwifi` oder Realtek) **plus** optionaler **USB-Ethernet / Tethering-Treiber (`CDC-ECM` / `RNDIS` / QEMU `usb-net`)** für sofortiges echtes Internet über USB-Adapter oder Smartphones.
 
 ## Meilenstein 2: Sicherheit & Systemhärtung
-- X.509-Zertifikatsketten- und Signaturprüfung gegen einen eingebetteten Root-CA-Trust-Store in [tls.c](file:///C:/Users/marku/Downloads/AI-OS/kernel/src/net/tls.c).
-- Erweiterung des PCI-Scanners ([pci.c](file:///C:/Users/marku/Downloads/AI-OS/kernel/src/drivers/pci.c)) auf Bus `0..255` bzw. ACPI-MCFG (PCIe ECAM).
-- Hardware-Entropie (`RDRAND`/`RDSEED`) für Krypto-Zufallszahlen.
+- [x] X.509-Zertifikatsketten- und Signaturprüfung gegen eingebetteten Root-CA-Trust-Store (2026-12-23).
+- [x] PCI-Scan über Bus `0..255`, Gerätetabelle auf 256 Funktionen erweitert (2026-12-23).
+- [x] Hardware-Entropie: `RDRAND` wird in `csprng_bytes()` genutzt.
+- [ ] ACPI-MCFG (PCIe ECAM) für weitere PCI-Segmente und erweiterten Konfigurationsraum.
+- [ ] Authentifizierte Zeitquelle und Sperrprüfung (OCSP) für TLS.
+
+## Webbrowser
+- [x] Eigene Engine in Ring 3 (HTML, CSS, Layout, Bilder, Formulare, Tabs) und TLS 1.3 (2026-12-23).
+- [x] WebP, SVG, Webfonts (WOFF/WOFF2), Verläufe, Schatten, Umlaut-Domains (2026-12-23).
+- [x] Suche in der Seite, Markieren und Kopieren, Zoom, Downloads (2026-12-23).
+- [x] JavaScript mit QuickJS und eigener DOM-Anbindung (2026-12-23).
+- [ ] `<canvas>`, CSS-Animationen und -Transformationen, `<iframe>`.
+- [ ] Skripte in Scheiben ausführen, damit das Fenster immer reagiert.
+- [ ] Datei-Uploads, dauerhafte Cookies (freiwillig).
 
 ## Meilenstein 3: Desktop-, Terminal- & App-Feinschliff
+- [x] C-IDE mit Mauszeiger, Auswahl, Rückgängig; Zwischenablage für das ganze System; USB-Sticks im Betrieb (2026-12-23).
+- [x] Pulldown-Menüs, freie Fenstergröße, eigene Desktop-Symbole, Systemzustand auf Stick oder im Image (2026-12-23).
+- [x] Schreibschutz für fremde eingebaute Platten, Rückfrage vor dem Formatieren (2026-12-23).
+- [ ] Test auf echter Hardware, bebilderte Anleitung.
+- [ ] USB-Hubs, exFAT, Ordner kopieren.
 - Saubere Entkopplung von Terminal-Logikspalten und aktueller Fensterbreite (`TERM_COLS` vs. dynamisches Wrap ohne Einzelzeichen-Umbruch).
 - Weitere LAN-Treiber (`e1000e`, `RTL8111/8168`) für moderne Desktop-/Notebook-Hardware.
 - Paket-/App-Verwaltung über HTTPS zum Nachladen von Userland-Programmen auf `/disk`.

@@ -1,13 +1,20 @@
 #include "net/tls.h"
 #include "net/net.h"
+#include "net/pubkey.h"
+#include "net/sha2.h"
+#include "net/x509.h"
+#include "cpu/rtc.h"
 #include "drivers/serial.h"
 #include "drivers/timer.h"
 #include "lib/kstring.h"
 #include "mm/heap.h"
 
 /* =========================================================================
- * AI-OS Freestanding TLS 1.2 Client
- * Cipher suites:
+ * AI-OS Freestanding TLS 1.3 / 1.2 Client
+ * TLS 1.3 (X25519 only):
+ *   - 0x1303: TLS_CHACHA20_POLY1305_SHA256
+ *   - 0x1301: TLS_AES_128_GCM_SHA256
+ * TLS 1.2 cipher suites:
  *   - 0xCCA8: TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
  *   - 0xCCA9: TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
  *   - 0xC02F: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
@@ -24,17 +31,28 @@
 #define TLS_HS_SERVER_HELLO  2
 #define TLS_HS_CERTIFICATE   11
 #define TLS_HS_SERVER_KEX    12
+#define TLS_HS_CERT_REQUEST  13
 #define TLS_HS_SERVER_DONE   14
 #define TLS_HS_CLIENT_KEX    16
 #define TLS_HS_FINISHED      20
+#define TLS_HS_CERT_VERIFY   15
+#define TLS_HS_KEY_UPDATE    24
 
 #define CS_ECDHE_ECDSA_AES128_GCM    0xC02Bu
 #define CS_ECDHE_RSA_AES128_GCM      0xC02Fu
 #define CS_ECDHE_RSA_CHACHA20        0xCCA8u
 #define CS_ECDHE_ECDSA_CHACHA20      0xCCA9u
 
+#define CS_TLS13_AES128_GCM          0x1301u
+#define CS_TLS13_CHACHA20            0x1303u
+
 #define CURVE_SECP256R1 0x0017u
 #define CURVE_X25519    0x001Du
+
+#define TLS_MAX_HANDSHAKE_MSG 65536u
+#define TLS_NTP_RETRY_MS      60000u
+
+static const char *g_tls_error = "ok";
 
 /* --- Endian & PRNG helpers --- */
 static inline uint32_t get_be32(const uint8_t *p)
@@ -79,93 +97,7 @@ static inline void put_le32(uint8_t *p, uint32_t v)
     p[2] = (uint8_t)((v >> 16) & 0xFF);
     p[3] = (uint8_t)(v >> 24);
 }
-static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
 static inline uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
-
-/* --- SHA-256 --- */
-typedef struct {
-    uint32_t state[8];
-    uint64_t bitlen;
-    uint8_t  data[64];
-    size_t   datalen;
-} Sha256Ctx;
-
-static const uint32_t K256[64] = {
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-};
-
-static void sha256_transform(Sha256Ctx *ctx, const uint8_t blk[64])
-{
-    uint32_t m[64];
-    for (int i = 0; i < 16; ++i) m[i] = get_be32(blk + i * 4);
-    for (int i = 16; i < 64; ++i) {
-        uint32_t s0 = rotr32(m[i - 15], 7) ^ rotr32(m[i - 15], 18) ^ (m[i - 15] >> 3);
-        uint32_t s1 = rotr32(m[i - 2], 17) ^ rotr32(m[i - 2], 19) ^ (m[i - 2] >> 10);
-        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
-    }
-    uint32_t a = ctx->state[0], b = ctx->state[1], c = ctx->state[2], d = ctx->state[3];
-    uint32_t e = ctx->state[4], f = ctx->state[5], g = ctx->state[6], h = ctx->state[7];
-    for (int i = 0; i < 64; ++i) {
-        uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
-        uint32_t ch = (e & f) ^ ((~e) & g);
-        uint32_t t1 = h + S1 + ch + K256[i] + m[i];
-        uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
-        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        uint32_t t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
-    }
-    ctx->state[0] += a; ctx->state[1] += b; ctx->state[2] += c; ctx->state[3] += d;
-    ctx->state[4] += e; ctx->state[5] += f; ctx->state[6] += g; ctx->state[7] += h;
-}
-
-static void sha256_init(Sha256Ctx *ctx)
-{
-    ctx->datalen = 0;
-    ctx->bitlen = 0;
-    ctx->state[0] = 0x6a09e667u; ctx->state[1] = 0xbb67ae85u;
-    ctx->state[2] = 0x3c6ef372u; ctx->state[3] = 0xa54ff53au;
-    ctx->state[4] = 0x510e527fu; ctx->state[5] = 0x9b05688cu;
-    ctx->state[6] = 0x1f83d9abu; ctx->state[7] = 0x5be0cd19u;
-}
-
-static void sha256_update(Sha256Ctx *ctx, const void *data, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t i = 0; i < len; ++i) {
-        ctx->data[ctx->datalen++] = p[i];
-        if (ctx->datalen == 64) {
-            sha256_transform(ctx, ctx->data);
-            ctx->bitlen += 512;
-            ctx->datalen = 0;
-        }
-    }
-}
-
-static void sha256_final(Sha256Ctx *ctx, uint8_t out[32])
-{
-    size_t i = ctx->datalen;
-    if (ctx->datalen < 56) {
-        ctx->data[i++] = 0x80;
-        while (i < 56) ctx->data[i++] = 0;
-    } else {
-        ctx->data[i++] = 0x80;
-        while (i < 64) ctx->data[i++] = 0;
-        sha256_transform(ctx, ctx->data);
-        kmemset(ctx->data, 0, 56);
-    }
-    ctx->bitlen += ctx->datalen * 8;
-    put_be64(ctx->data + 56, ctx->bitlen);
-    sha256_transform(ctx, ctx->data);
-    for (int k = 0; k < 8; ++k) put_be32(out + k * 4, ctx->state[k]);
-}
 
 static void hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t msg_len, uint8_t out[32])
 {
@@ -505,24 +437,51 @@ static void aes128_encrypt_block(const uint8_t rk[176], const uint8_t in[16], ui
     kmemcpy(out, s, 16);
 }
 
-static void ghash_mul(uint8_t x[16], const uint8_t h[16])
+static uint64_t get_be64(const uint8_t *p) { return ((uint64_t)get_be32(p) << 32) | get_be32(p + 4); }
+
+/* 4-bit tables: m[i] = i * H, computed once per record */
+typedef struct { uint64_t hi[16], lo[16]; } GhashKey;
+
+static void ghash_init(GhashKey *k, const uint8_t h[16])
 {
-    uint8_t z[16], v[16];
-    kmemset(z, 0, 16);
-    kmemcpy(v, h, 16);
-    for (int i = 0; i < 128; ++i) {
-        if ((x[i >> 3] >> (7 - (i & 7))) & 1) {
-            for (int k = 0; k < 16; ++k) z[k] ^= v[k];
-        }
-        int lsb = v[15] & 1;
-        for (int k = 15; k > 0; --k) v[k] = (uint8_t)((v[k] >> 1) | ((v[k - 1] & 1) << 7));
-        v[0] >>= 1;
-        if (lsb) v[0] ^= 0xE1u;
+    uint64_t vh = get_be64(h), vl = get_be64(h + 8);
+    k->hi[0] = k->lo[0] = 0;
+    k->hi[8] = vh; k->lo[8] = vl;
+    for (int i = 4; i > 0; i >>= 1) {
+        uint64_t t = (vl & 1u) ? 0xE100000000000000ULL : 0;
+        vl = (vh << 63) | (vl >> 1);
+        vh = (vh >> 1) ^ t;
+        k->hi[i] = vh; k->lo[i] = vl;
     }
-    kmemcpy(x, z, 16);
+    for (int i = 2; i < 16; i <<= 1)
+        for (int j = 1; j < i; ++j) {
+            k->hi[i + j] = k->hi[i] ^ k->hi[j];
+            k->lo[i + j] = k->lo[i] ^ k->lo[j];
+        }
 }
 
-static void ghash_update(uint8_t y[16], const uint8_t h[16], const uint8_t *data, size_t len)
+static void ghash_mul(uint8_t x[16], const GhashKey *k)
+{
+    static const uint16_t red[16] = {
+        0x0000, 0x1c20, 0x3840, 0x2460, 0x7080, 0x6ca0, 0x48c0, 0x54e0,
+        0xe100, 0xfd20, 0xd940, 0xc560, 0x9180, 0x8da0, 0xa9c0, 0xb5e0
+    };
+    uint64_t zh = 0, zl = 0;
+    for (int i = 31; i >= 0; --i) {
+        int nib = (i & 1) ? (x[i >> 1] & 0x0F) : (x[i >> 1] >> 4);
+        if (i != 31) {
+            int rem = (int)(zl & 0x0F);
+            zl = (zh << 60) | (zl >> 4);
+            zh = (zh >> 4) ^ ((uint64_t)red[rem] << 48);
+        }
+        zh ^= k->hi[nib];
+        zl ^= k->lo[nib];
+    }
+    put_be64(x, zh);
+    put_be64(x + 8, zl);
+}
+
+static void ghash_update(uint8_t y[16], const GhashKey *h, const uint8_t *data, size_t len)
 {
     while (len > 0) {
         size_t chunk = (len < 16) ? len : 16;
@@ -541,6 +500,8 @@ static void aes128_gcm_aead(const uint8_t key[16], const uint8_t nonce[12],
     aes128_key_expand(key, rk);
     kmemset(h, 0, 16);
     aes128_encrypt_block(rk, h, h);
+    GhashKey hk;
+    ghash_init(&hk, h);
 
     kmemcpy(j0, nonce, 12);
     put_be32(j0 + 12, 1);
@@ -549,9 +510,9 @@ static void aes128_gcm_aead(const uint8_t key[16], const uint8_t nonce[12],
     kmemcpy(ctr, j0, 16);
     uint8_t y[16];
     kmemset(y, 0, 16);
-    ghash_update(y, h, aad, aad_len);
+    ghash_update(y, &hk, aad, aad_len);
 
-    if (!encrypt) ghash_update(y, h, in, len);
+    if (!encrypt) ghash_update(y, &hk, in, len);
 
     for (size_t off = 0; off < len; off += 16) {
         uint32_t c = get_be32(ctr + 12) + 1u;
@@ -561,12 +522,12 @@ static void aes128_gcm_aead(const uint8_t key[16], const uint8_t nonce[12],
         for (size_t i = 0; i < chunk; ++i) out[off + i] = in[off + i] ^ ks[i];
     }
 
-    if (encrypt) ghash_update(y, h, out, len);
+    if (encrypt) ghash_update(y, &hk, out, len);
 
     uint8_t len_blk[16];
     put_be64(len_blk, (uint64_t)aad_len * 8ULL);
     put_be64(len_blk + 8, (uint64_t)len * 8ULL);
-    ghash_update(y, h, len_blk, 16);
+    ghash_update(y, &hk, len_blk, 16);
     for (int i = 0; i < 16; ++i) tag_out[i] = y[i] ^ e0[i];
 }
 
@@ -669,192 +630,6 @@ static void x25519_scalarmult(uint8_t out[32], const uint8_t scalar[32], const u
     fe_inv(c, c); fe_mul(a, a, c); fe_pack(out, a);
 }
 
-/* --- secp256r1 / P-256 (NIST P-256, big-endian 256-bit -> 8x32-bit limbs LE) --- */
-typedef struct { uint32_t v[8]; } U256;
-
-static const U256 P256_P = {{0xffffffffu,0xffffffffu,0xffffffffu,0x00000000u,0x00000000u,0x00000000u,0x00000001u,0xffffffffu}};
-static const U256 P256_B = {{0x27d2604bu,0x3bce3c3eu,0xcc53b0f6u,0x651d06b0u,0x769886bcu,0xb3ebbd55u,0xaa3a93e7u,0x5ac635d8u}};
-static const U256 P256_GX = {{0xd898c296u,0xf4a13945u,0x2deb33a0u,0x77037d81u,0x63a440f2u,0xf8bce6e5u,0xe12c4247u,0x6b17d1f2u}};
-static const U256 P256_GY = {{0x37bf51f5u,0xcbb64068u,0x6b315eceu,0x2bce3357u,0x7c0f9e16u,0x8ee7eb4au,0xfe1a7f9bu,0x4fe342e2u}};
-
-static void u256_from_be(U256 *r, const uint8_t be[32])
-{
-    for (int i = 0; i < 8; ++i) r->v[7 - i] = get_be32(be + i * 4);
-}
-static void u256_to_be(const U256 *a, uint8_t be[32])
-{
-    for (int i = 0; i < 8; ++i) put_be32(be + i * 4, a->v[7 - i]);
-}
-static int u256_cmp(const U256 *a, const U256 *b)
-{
-    for (int i = 7; i >= 0; --i) {
-        if (a->v[i] > b->v[i]) return 1;
-        if (a->v[i] < b->v[i]) return -1;
-    }
-    return 0;
-}
-static int u256_is_zero(const U256 *a)
-{
-    for (int i = 0; i < 8; ++i) if (a->v[i]) return 0;
-    return 1;
-}
-static uint32_t u256_add_raw(U256 *r, const U256 *a, const U256 *b)
-{
-    uint64_t c = 0;
-    for (int i = 0; i < 8; ++i) { c += (uint64_t)a->v[i] + b->v[i]; r->v[i] = (uint32_t)c; c >>= 32; }
-    return (uint32_t)c;
-}
-static uint32_t u256_sub_raw(U256 *r, const U256 *a, const U256 *b)
-{
-    int64_t bw = 0;
-    for (int i = 0; i < 8; ++i) {
-        int64_t d = (int64_t)a->v[i] - (int64_t)b->v[i] - bw;
-        if (d < 0) { d += (1LL << 32); bw = 1; } else bw = 0;
-        r->v[i] = (uint32_t)d;
-    }
-    return (uint32_t)bw;
-}
-static void fp_add(U256 *r, const U256 *a, const U256 *b)
-{
-    uint32_t c = u256_add_raw(r, a, b);
-    if (c || u256_cmp(r, &P256_P) >= 0) u256_sub_raw(r, r, &P256_P);
-}
-static void fp_sub(U256 *r, const U256 *a, const U256 *b)
-{
-    if (u256_sub_raw(r, a, b)) u256_add_raw(r, r, &P256_P);
-}
-static void fp_mul(U256 *r, const U256 *a, const U256 *b)
-{
-    uint32_t t[16];
-    kmemset(t, 0, sizeof(t));
-    for (int i = 0; i < 8; ++i) {
-        uint64_t c = 0;
-        for (int j = 0; j < 8; ++j) {
-            uint64_t uv = (uint64_t)a->v[i] * b->v[j] + t[i + j] + c;
-            t[i + j] = (uint32_t)uv;
-            c = uv >> 32;
-        }
-        t[i + 8] = (uint32_t)c;
-    }
-    /* Reduce 512-bit t mod P-256 using 2^256 = 2^224 - 2^192 - 2^96 + 1 */
-    uint32_t r2[17];
-    for (int i = 0; i < 16; ++i) r2[i] = t[i];
-    r2[16] = 0;
-    for (int hi = 15; hi >= 8; --hi) {
-        uint64_t w = r2[hi];
-        if (!w) continue;
-        r2[hi] = 0;
-        /* Add w * (2^224 - 2^192 - 2^96 + 1) shifted by (hi - 8) words */
-        int sh = hi - 8;
-        uint64_t acc = (uint64_t)r2[sh] + w;
-        r2[sh] = (uint32_t)acc; acc >>= 32;
-        for (int k = sh + 1; k < 16 && acc; ++k) { acc += r2[k]; r2[k] = (uint32_t)acc; acc >>= 32; }
-
-        int64_t sub1 = (int64_t)r2[sh + 3] - (int64_t)w;
-        int64_t bw = 0;
-        if (sub1 < 0) {
-            int64_t q = (-sub1 + 0xFFFFFFFFLL) >> 32;
-            r2[sh + 3] = (uint32_t)(sub1 + (q << 32));
-            bw = q;
-        } else r2[sh + 3] = (uint32_t)sub1;
-        for (int k = sh + 4; k < 17 && bw; ++k) {
-            int64_t d = (int64_t)r2[k] - bw;
-            if (d < 0) { int64_t q = (-d + 0xFFFFFFFFLL) >> 32; r2[k] = (uint32_t)(d + (q << 32)); bw = q; }
-            else { r2[k] = (uint32_t)d; bw = 0; }
-        }
-
-        int64_t sub2 = (int64_t)r2[sh + 6] - (int64_t)w;
-        bw = 0;
-        if (sub2 < 0) {
-            int64_t q = (-sub2 + 0xFFFFFFFFLL) >> 32;
-            r2[sh + 6] = (uint32_t)(sub2 + (q << 32));
-            bw = q;
-        } else r2[sh + 6] = (uint32_t)sub2;
-        for (int k = sh + 7; k < 17 && bw; ++k) {
-            int64_t d = (int64_t)r2[k] - bw;
-            if (d < 0) { int64_t q = (-d + 0xFFFFFFFFLL) >> 32; r2[k] = (uint32_t)(d + (q << 32)); bw = q; }
-            else { r2[k] = (uint32_t)d; bw = 0; }
-        }
-
-        acc = (uint64_t)r2[sh + 7] + w;
-        r2[sh + 7] = (uint32_t)acc; acc >>= 32;
-        for (int k = sh + 8; k < 17 && acc; ++k) { acc += r2[k]; r2[k] = (uint32_t)acc; acc >>= 32; }
-    }
-    /* Wait: simpler exact Solinas / binary reduction via bit-shift mod P256_P for 100% certainty! */
-    (void)r2;
-    U256 res = {{0}};
-    for (int bit = 511; bit >= 0; --bit) {
-        uint32_t c = u256_add_raw(&res, &res, &res);
-        if ((t[bit >> 5] >> (bit & 31)) & 1u) {
-            c += u256_add_raw(&res, &res, &(U256){{1,0,0,0,0,0,0,0}});
-        }
-        if (c || u256_cmp(&res, &P256_P) >= 0) u256_sub_raw(&res, &res, &P256_P);
-    }
-    *r = res;
-}
-static void fp_sq(U256 *r, const U256 *a) { fp_mul(r, a, a); }
-static void fp_inv(U256 *r, const U256 *a)
-{
-    /* Fermat: a^(p-2) mod p */
-    U256 exp = P256_P;
-    u256_sub_raw(&exp, &exp, &(U256){{2,0,0,0,0,0,0,0}});
-    U256 res = {{1,0,0,0,0,0,0,0}}, base = *a;
-    for (int i = 0; i < 256; ++i) {
-        if ((exp.v[i >> 5] >> (i & 31)) & 1u) fp_mul(&res, &res, &base);
-        fp_sq(&base, &base);
-    }
-    *r = res;
-}
-
-typedef struct { U256 x, y; int inf; } P256Pt;
-
-static void p256_double(P256Pt *r, const P256Pt *p)
-{
-    if (p->inf || u256_is_zero(&p->y)) { r->inf = 1; return; }
-    U256 t1, t2, lam, x3, y3;
-    fp_sq(&t1, &p->x);
-    fp_add(&t2, &t1, &t1); fp_add(&t1, &t2, &t1); /* 3x^2 */
-    U256 three = {{3,0,0,0,0,0,0,0}};
-    fp_sub(&t1, &t1, &three); /* 3x^2 - 3 */
-    fp_add(&t2, &p->y, &p->y);
-    fp_inv(&t2, &t2);
-    fp_mul(&lam, &t1, &t2);
-    fp_sq(&x3, &lam); fp_sub(&x3, &x3, &p->x); fp_sub(&x3, &x3, &p->x);
-    fp_sub(&t1, &p->x, &x3); fp_mul(&y3, &lam, &t1); fp_sub(&y3, &y3, &p->y);
-    r->x = x3; r->y = y3; r->inf = 0;
-}
-
-static void p256_add(P256Pt *r, const P256Pt *p, const P256Pt *q)
-{
-    if (p->inf) { *r = *q; return; }
-    if (q->inf) { *r = *p; return; }
-    if (u256_cmp(&p->x, &q->x) == 0) {
-        if (u256_cmp(&p->y, &q->y) == 0) { p256_double(r, p); return; }
-        r->inf = 1; return;
-    }
-    U256 dy, dx, lam, x3, y3, t1;
-    fp_sub(&dy, &q->y, &p->y);
-    fp_sub(&dx, &q->x, &p->x);
-    fp_inv(&dx, &dx);
-    fp_mul(&lam, &dy, &dx);
-    fp_sq(&x3, &lam); fp_sub(&x3, &x3, &p->x); fp_sub(&x3, &x3, &q->x);
-    fp_sub(&t1, &p->x, &x3); fp_mul(&y3, &lam, &t1); fp_sub(&y3, &y3, &p->y);
-    r->x = x3; r->y = y3; r->inf = 0;
-}
-
-static void p256_scalarmult(P256Pt *out, const uint8_t scalar_be[32], const P256Pt *pt)
-{
-    P256Pt res; res.inf = 1;
-    P256Pt add = *pt;
-    U256 k; u256_from_be(&k, scalar_be);
-    for (int i = 0; i < 256; ++i) {
-        if ((k.v[i >> 5] >> (i & 31)) & 1u) p256_add(&res, &res, &add);
-        p256_double(&add, &add);
-    }
-    *out = res;
-    (void)P256_B;
-}
-
 /* --- TLS Connection Structure --- */
 struct TlsConn {
     int      sock;
@@ -881,7 +656,16 @@ struct TlsConn {
 
     Sha256Ctx hs_hash;
     char     peer_cn[64];
+
+    int      v13;
+    uint8_t  rx_secret[32];     /* TLS 1.3 traffic secrets, for KeyUpdate */
+    uint8_t  tx_secret[32];
 };
+
+static int suite_is_chacha(uint16_t cs)
+{
+    return cs == CS_ECDHE_RSA_CHACHA20 || cs == CS_ECDHE_ECDSA_CHACHA20 || cs == CS_TLS13_CHACHA20;
+}
 
 static int tcp_read_exact(int sock, uint8_t *buf, size_t len)
 {
@@ -920,7 +704,28 @@ static int tls_send_raw_record(TlsConn *c, uint8_t ct, const uint8_t *data, size
         return (rc == (int)(5 + len)) ? 0 : -1;
     }
 
-    int is_chacha = (c->cipher == CS_ECDHE_RSA_CHACHA20 || c->cipher == CS_ECDHE_ECDSA_CHACHA20);
+    int is_chacha = suite_is_chacha(c->cipher);
+    if (c->v13) {
+        size_t in_len = len + 1;
+        uint8_t *rec = (uint8_t *)kmalloc(5 + in_len + 16 + in_len);
+        if (!rec) return -1;
+        uint8_t *in = rec + 5 + in_len + 16, nonce[12], seq[8];
+        if (len > 0) kmemcpy(in, data, len);
+        in[len] = ct;
+        rec[0] = TLS_CT_APPDATA; rec[1] = 0x03; rec[2] = 0x03;
+        put_be16(rec + 3, (uint16_t)(in_len + 16));
+        put_be64(seq, c->seq_tx++);
+        kmemcpy(nonce, c->client_write_iv, 12);
+        for (int i = 0; i < 8; ++i) nonce[4 + i] ^= seq[i];
+        if (is_chacha)
+            chacha20_poly1305_aead(c->client_write_key, nonce, rec, 5, in, rec + 5, in_len, rec + 5 + in_len, 1);
+        else
+            aes128_gcm_aead(c->client_write_key, nonce, rec, 5, in, rec + 5, in_len, rec + 5 + in_len, 1);
+        int rc = net_tcp_send(c->sock, rec, 5 + in_len + 16);
+        int want = (int)(5 + in_len + 16);
+        kfree(rec);
+        return rc == want ? 0 : -1;
+    }
     uint8_t aad[13];
     put_be64(aad, c->seq_tx);
     aad[8] = ct; aad[9] = 0x03; aad[10] = 0x03;
@@ -956,6 +761,8 @@ static int tls_send_raw_record(TlsConn *c, uint8_t ct, const uint8_t *data, size
 static int tls_recv_record(TlsConn *c, uint8_t *ct_out, uint8_t **payload_out, size_t *len_out)
 {
     uint8_t hdr[5];
+    int skipped = 0;
+again:
     if (tcp_read_exact(c->sock, hdr, 5) != 0)
         return -1;
     uint8_t ct = hdr[0];
@@ -977,7 +784,33 @@ static int tls_recv_record(TlsConn *c, uint8_t *ct_out, uint8_t **payload_out, s
         return 0;
     }
 
-    int is_chacha = (c->cipher == CS_ECDHE_RSA_CHACHA20 || c->cipher == CS_ECDHE_ECDSA_CHACHA20);
+    int is_chacha = suite_is_chacha(c->cipher);
+    if (c->v13) {
+        if (ct == TLS_CT_CHANGE_CIPHER && skipped++ < 2) { /* middlebox compatibility, no meaning */
+            kfree(raw);
+            goto again;
+        }
+        if (ct != TLS_CT_APPDATA || rlen < 17) { kfree(raw); return -1; }
+        size_t n = rlen - 16u;
+        uint8_t *plain = (uint8_t *)kmalloc(n);
+        if (!plain) { kfree(raw); return -1; }
+        uint8_t nonce[12], seq[8], tag[16];
+        put_be64(seq, c->seq_rx);
+        kmemcpy(nonce, c->server_write_iv, 12);
+        for (int i = 0; i < 8; ++i) nonce[4 + i] ^= seq[i];
+        if (is_chacha) chacha20_poly1305_aead(c->server_write_key, nonce, hdr, 5, raw, plain, n, tag, 0);
+        else           aes128_gcm_aead(c->server_write_key, nonce, hdr, 5, raw, plain, n, tag, 0);
+        int bad = 0;
+        for (int i = 0; i < 16; ++i) bad |= tag[i] ^ raw[n + i];
+        kfree(raw);
+        while (n > 0 && plain[n - 1] == 0) --n;     /* padding */
+        if (bad || n == 0) { kfree(plain); return -2; }
+        c->seq_rx++;
+        *ct_out = plain[n - 1];
+        *payload_out = plain;
+        *len_out = n - 1;
+        return 0;
+    }
     size_t overhead = is_chacha ? 16u : 24u;
     if (rlen < overhead) { kfree(raw); return -1; }
     size_t plen = rlen - overhead;
@@ -1027,6 +860,8 @@ static int tls_next_handshake_msg(TlsConn *c, uint8_t *type_out, uint8_t **body_
     for (;;) {
         if (c->hs_len >= 4) {
             uint32_t mlen = ((uint32_t)c->hs_buf[1] << 16) | ((uint32_t)c->hs_buf[2] << 8) | c->hs_buf[3];
+            if (mlen > TLS_MAX_HANDSHAKE_MSG)
+                return -1;
             if (c->hs_len >= 4 + mlen) {
                 uint8_t *msg = (uint8_t *)kmalloc(4 + mlen);
                 if (!msg) return -1;
@@ -1088,8 +923,354 @@ static void extract_cert_cn(const uint8_t *cert, size_t len, char *cn_out, size_
     }
 }
 
-TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
+/* Unix time for certificate checks: NTP if available, else the CMOS clock. */
+static int64_t tls_now(void)
 {
+    static uint64_t next_try = 0;
+    uint32_t y, mo, d, h, mi, s;
+    if (net_get_utc_time(&y, &mo, &d, &h, &mi, &s) != 0 && timer_uptime_ms() >= next_try) {
+        next_try = timer_uptime_ms() + TLS_NTP_RETRY_MS;
+        (void)net_ntp_sync(0);
+    }
+    if (net_get_utc_time(&y, &mo, &d, &h, &mi, &s) == 0) {
+        int64_t t = days_from_civil(y, mo, d) * 86400 + (int64_t)h * 3600 + mi * 60 + s;
+        if (t >= g_ca_roots_built)
+            return t;
+    }
+    return rtc_read_unix();
+}
+
+/* Certificate message body: 24-bit list length, then 24-bit length + DER each */
+static int tls_check_certificate(TlsConn *c, const uint8_t *p, size_t blen, const char *host, PubKey *leaf_key)
+{
+    /* TLS 1.3 puts a request context in front and extensions behind every certificate */
+    if (c->v13) {
+        g_tls_error = "malformed certificate message";
+        if (blen < 1 || p[0] != 0) return -1;
+        ++p; --blen;
+    }
+    X509Blob certs[X509_MAX_CHAIN];
+    int n = 0;
+    size_t off = 3;
+    g_tls_error = "malformed certificate message";
+    if (blen < 3 || (((size_t)p[0] << 16) | ((size_t)p[1] << 8) | p[2]) != blen - 3)
+        return -1;
+    while (off < blen) {
+        if (blen - off < 3) return -1;
+        size_t len = ((size_t)p[off] << 16) | ((size_t)p[off + 1] << 8) | p[off + 2];
+        off += 3;
+        if (len == 0 || len > blen - off) return -1;
+        if (n < X509_MAX_CHAIN) {
+            certs[n].der = p + off;
+            certs[n].len = len;
+            ++n;
+        }
+        off += len;
+        if (c->v13) {
+            if (blen - off < 2) return -1;
+            size_t ext = get_be16(p + off);
+            off += 2;
+            if (ext > blen - off) return -1;
+            off += ext;
+        }
+    }
+    if (n == 0) return -1;
+    extract_cert_cn(certs[0].der, certs[0].len, c->peer_cn, sizeof(c->peer_cn));
+
+    const char *root = "";
+    X509Err e = x509_verify(certs, n, host, tls_now(), leaf_key, &root);
+    g_tls_error = x509_strerror(e);
+    if (e != X509_OK) {
+        static char detail[200];
+        char issuer[120];
+        x509_issuer(&certs[0], issuer, sizeof(issuer));
+        if (issuer[0]) {
+            ksnprintf(detail, sizeof(detail), "%s [issuer: %s]", g_tls_error, issuer);
+            g_tls_error = detail;
+        }
+        return -1;
+    }
+
+    if (c->v13) {
+        serial_printf("[TLS ] Certificate OK for %s (root '%s')\n", host, root);
+        return 0;
+    }
+    int ec_suite = (c->cipher == CS_ECDHE_ECDSA_CHACHA20 || c->cipher == CS_ECDHE_ECDSA_AES128_GCM);
+    if (ec_suite != (leaf_key->type != PK_RSA)) {
+        g_tls_error = "certificate key does not fit the cipher suite";
+        return -1;
+    }
+    serial_printf("[TLS ] Certificate OK for %s (root '%s')\n", host, root);
+    return 0;
+}
+
+/* ServerKeyExchange: signature over client_random || server_random || ECDH params */
+static int tls_check_ske_signature(const uint8_t client_random[32], const uint8_t server_random[32],
+                                   const uint8_t *p, size_t params_len, size_t blen, const PubKey *key)
+{
+    if (blen < params_len + 4) return 0;
+    uint16_t alg = get_be16(p + params_len);
+    size_t sig_len = get_be16(p + params_len + 2);
+    const uint8_t *sig = p + params_len + 4;
+    if (params_len + 4 + sig_len != blen || params_len > 4 + 65) return 0;
+
+    uint8_t msg[64 + 4 + 65], h[SHA2_MAX_LEN];
+    kmemcpy(msg, client_random, 32);
+    kmemcpy(msg + 32, server_random, 32);
+    kmemcpy(msg + 64, p, params_len);
+
+    static const uint8_t hash_len[3] = { 32, 48, 64 };
+    uint8_t hi = (uint8_t)(alg >> 8), lo = (uint8_t)alg;
+    if (hi == 0x08 && lo >= 4 && lo <= 6) {             /* rsa_pss_rsae_sha256/384/512 */
+        size_t hl = hash_len[lo - 4];
+        return sha2_digest(hl, msg, 64 + params_len, h) == 0 && rsa_pss_verify(key, hl, h, sig, sig_len);
+    }
+    if (hi >= 4 && hi <= 6 && (lo == 1 || lo == 3)) {   /* sha256/384/512 with rsa / ecdsa */
+        size_t hl = hash_len[hi - 4];
+        if (sha2_digest(hl, msg, 64 + params_len, h) != 0) return 0;
+        return lo == 1 ? rsa_pkcs1_verify(key, hl, h, sig, sig_len)
+                       : ecdsa_verify(key, hl, h, sig, sig_len);
+    }
+    return 0;
+}
+
+/* --- TLS 1.3 (RFC 8446), SHA-256 suites --- */
+static void hkdf_expand_label(const uint8_t secret[32], const char *label, const uint8_t *ctx, size_t ctx_len,
+                              uint8_t *out, size_t out_len)
+{
+    uint8_t info[2 + 1 + 6 + 16 + 1 + 32 + 1];
+    size_t n = 0, ll = kstrlen(label);
+    put_be16(info, (uint16_t)out_len); n = 2;
+    info[n++] = (uint8_t)(6 + ll);
+    kmemcpy(info + n, "tls13 ", 6); n += 6;
+    kmemcpy(info + n, label, ll); n += ll;
+    info[n++] = (uint8_t)ctx_len;
+    if (ctx_len) kmemcpy(info + n, ctx, ctx_len);
+    n += ctx_len;
+    info[n++] = 1; /* one block is enough: out_len <= 32 */
+    uint8_t t[32];
+    hmac_sha256(secret, 32, info, n, t);
+    kmemcpy(out, t, out_len);
+}
+
+static void transcript(const TlsConn *c, uint8_t out[32])
+{
+    Sha256Ctx h = c->hs_hash;
+    sha256_final(&h, out);
+}
+
+static void set_keys_13(TlsConn *c, int tx, const uint8_t secret[32])
+{
+    size_t kl = suite_is_chacha(c->cipher) ? 32 : 16;
+    hkdf_expand_label(secret, "key", 0, 0, tx ? c->client_write_key : c->server_write_key, kl);
+    hkdf_expand_label(secret, "iv", 0, 0, tx ? c->client_write_iv : c->server_write_iv, 12);
+    kmemcpy(tx ? c->tx_secret : c->rx_secret, secret, 32);
+    if (tx) { c->seq_tx = 0; c->encrypted_tx = 1; }
+    else    { c->seq_rx = 0; c->encrypted_rx = 1; }
+}
+
+/* 0: TLS 1.2 ServerHello, 1: TLS 1.3 with an X25519 share, 2: HelloRetryRequest, -1: malformed */
+static int tls_server_hello_13(const uint8_t *p, size_t blen, uint8_t peer[32])
+{
+    static const uint8_t hrr[32] = {
+        0xCF,0x21,0xAD,0x74,0xE5,0x9A,0x61,0x11,0xBE,0x1D,0x8C,0x02,0x1E,0x65,0xB8,0x91,
+        0xC2,0xA2,0x11,0x16,0x7A,0xBB,0x8C,0x5E,0x07,0x9E,0x09,0xE2,0xC8,0xA8,0x33,0x9C
+    };
+    size_t off = 35u + p[34] + 3u;
+    int v13 = 0, share = 0;
+    if (off == blen) return 0;
+    if (blen - off < 2 || get_be16(p + off) != blen - off - 2) return -1;
+    off += 2;
+    while (off < blen) {
+        if (blen - off < 4) return -1;
+        uint16_t type = get_be16(p + off);
+        size_t len = get_be16(p + off + 2);
+        off += 4;
+        if (len > blen - off) return -1;
+        if (type == 0x002B) {
+            if (len != 2 || get_be16(p + off) != 0x0304) return -1;
+            v13 = 1;
+        } else if (type == 0x0033 && len == 36 && get_be16(p + off) == CURVE_X25519 && get_be16(p + off + 2) == 32) {
+            kmemcpy(peer, p + off + 4, 32);
+            share = 1;
+        }
+        off += len;
+    }
+    uint16_t cs = get_be16(p + 35 + p[34]);
+    int suite13 = (cs == CS_TLS13_CHACHA20 || cs == CS_TLS13_AES128_GCM);
+    if (kmemcmp(p + 2, hrr, 32) == 0) return v13 ? 2 : -1;
+    if (!v13) return suite13 ? -1 : 0;
+    return (share && suite13) ? 1 : -1;
+}
+
+static int tls_check_cert_verify(const uint8_t *p, size_t blen, const uint8_t th[32], const PubKey *key)
+{
+    static const char ctx[] = "TLS 1.3, server CertificateVerify"; /* includes the 0 separator */
+    if (blen < 4 || (size_t)get_be16(p + 2) + 4u != blen) return 0;
+    uint16_t alg = get_be16(p);
+    const uint8_t *sig = p + 4;
+    size_t sig_len = blen - 4;
+    uint8_t msg[64 + sizeof(ctx) + 32], h[SHA2_MAX_LEN];
+    kmemset(msg, 0x20, 64);
+    kmemcpy(msg + 64, ctx, sizeof(ctx));
+    kmemcpy(msg + 64 + sizeof(ctx), th, 32);
+
+    size_t hl = 0;
+    if (alg == 0x0804 || (alg == 0x0403 && key->type == PK_EC_P256)) hl = 32;
+    else if (alg == 0x0805 || (alg == 0x0503 && key->type == PK_EC_P384)) hl = 48;
+    else if (alg == 0x0806) hl = 64;
+    if (!hl || sha2_digest(hl, msg, sizeof(msg), h) != 0) return 0;
+    return (alg >> 8) == 0x08 ? rsa_pss_verify(key, hl, h, sig, sig_len) : ecdsa_verify(key, hl, h, sig, sig_len);
+}
+
+/* Everything after ServerHello. Takes ownership of c. */
+static TlsConn *tls_finish_13(TlsConn *c, const char *host, const uint8_t x_priv[32],
+                              const uint8_t peer[32], int *err_out)
+{
+    static const uint8_t zero[32] = {0};
+    uint8_t shared[32], empty[32], sec[32], tmp[32], c_hs[32], s_hs[32], th[32], fk[32];
+    uint8_t *cert_msg = 0, *mbody = 0, acc = 0, req_ctx[1 + 255];
+    size_t mlen = 0;
+    int err = -13, cert_req = 0;
+    PubKey key;
+
+    c->v13 = 1;
+    x25519_scalarmult(shared, x_priv, peer);
+    for (int i = 0; i < 32; ++i) acc |= shared[i];
+    if (!acc || c->hs_len != 0) goto fail;
+
+    sha2_digest(32, "", 0, empty);
+    hmac_sha256(zero, 32, zero, 32, sec);                       /* early secret */
+    hkdf_expand_label(sec, "derived", empty, 32, tmp, 32);
+    hmac_sha256(tmp, 32, shared, 32, sec);                      /* handshake secret */
+    transcript(c, th);
+    hkdf_expand_label(sec, "c hs traffic", th, 32, c_hs, 32);
+    hkdf_expand_label(sec, "s hs traffic", th, 32, s_hs, 32);
+    hkdf_expand_label(sec, "derived", empty, 32, tmp, 32);
+    hmac_sha256(tmp, 32, zero, 32, sec);                        /* master secret */
+    set_keys_13(c, 0, s_hs);
+    set_keys_13(c, 1, c_hs);
+
+    /* EncryptedExtensions, [CertificateRequest], Certificate, CertificateVerify, Finished */
+    for (int stage = 0; stage < 4; ) {
+        uint8_t type = 0;
+        transcript(c, th);                                      /* up to, not including, the next message */
+        if (tls_next_handshake_msg(c, &type, &mbody, &mlen) != 0) { err = -3; goto fail; }
+        const uint8_t *p = mbody + 4;
+        size_t blen = mlen - 4;
+        if (type == 8 && stage == 0) {
+            stage = 1;
+        } else if (type == TLS_HS_CERT_REQUEST && stage == 1 && !cert_req) {
+            if (blen < 1 || 1u + p[0] > blen) goto fail;
+            kmemcpy(req_ctx, p, 1u + p[0]);
+            cert_req = 1;
+        } else if (type == TLS_HS_CERTIFICATE && stage == 1) {
+            cert_msg = mbody;                                   /* key points into it */
+            mbody = 0;
+            if (tls_check_certificate(c, p, blen, host, &key) != 0) { err = TLS_ERR_CERT; goto fail; }
+            stage = 2;
+        } else if (type == TLS_HS_CERT_VERIFY && stage == 2) {
+            if (!tls_check_cert_verify(p, blen, th, &key)) {
+                g_tls_error = "server failed to prove ownership of its certificate";
+                err = TLS_ERR_CERT;
+                goto fail;
+            }
+            stage = 3;
+        } else if (type == TLS_HS_FINISHED && stage == 3) {
+            hkdf_expand_label(s_hs, "finished", 0, 0, fk, 32);
+            hmac_sha256(fk, 32, th, 32, tmp);
+            int diff = (blen != 32);
+            for (size_t i = 0; i < 32 && !diff; ++i) diff |= p[i] ^ tmp[i];
+            if (diff || c->hs_len != 0) {
+                g_tls_error = "handshake was tampered with (bad Finished)";
+                err = -12;
+                goto fail;
+            }
+            stage = 4;
+        } else {
+            goto fail;
+        }
+        if (mbody) { kfree(mbody); mbody = 0; }
+    }
+
+    uint8_t c_ap[32], s_ap[32];
+    transcript(c, th);
+    hkdf_expand_label(sec, "c ap traffic", th, 32, c_ap, 32);
+    hkdf_expand_label(sec, "s ap traffic", th, 32, s_ap, 32);
+    set_keys_13(c, 0, s_ap);
+
+    /* Dummy ChangeCipherSpec, then our (empty) certificate if asked for, then Finished */
+    static const uint8_t ccs[6] = { TLS_CT_CHANGE_CIPHER, 3, 3, 0, 1, 1 };
+    if (net_tcp_send(c->sock, ccs, 6) != 6) goto fail;
+    if (cert_req) {
+        uint8_t *m = (uint8_t *)kmalloc(4 + 256 + 3);
+        if (!m) goto fail;
+        size_t n = 1u + req_ctx[0];
+        m[0] = TLS_HS_CERTIFICATE;
+        put_be24(m + 1, (uint32_t)(n + 3));
+        kmemcpy(m + 4, req_ctx, n);
+        put_be24(m + 4 + n, 0);
+        hs_hash_append(c, m, 4 + n + 3);
+        int rc = tls_send_raw_record(c, TLS_CT_HANDSHAKE, m, 4 + n + 3);
+        kfree(m);
+        if (rc != 0) goto fail;
+    }
+    uint8_t fin[36];
+    fin[0] = TLS_HS_FINISHED;
+    put_be24(fin + 1, 32);
+    hkdf_expand_label(c_hs, "finished", 0, 0, fk, 32);
+    transcript(c, th);
+    hmac_sha256(fk, 32, th, 32, fin + 4);
+    if (tls_send_raw_record(c, TLS_CT_HANDSHAKE, fin, 36) != 0) goto fail;
+    set_keys_13(c, 1, c_ap);
+
+    kfree(cert_msg);
+    serial_printf("[TLS ] Handshake OK (%s, CN='%s')\n", tls_cipher_name(c), c->peer_cn[0] ? c->peer_cn : host);
+    g_tls_error = "ok";
+    if (err_out) *err_out = 0;
+    return c;
+
+fail:
+    if (mbody) kfree(mbody);
+    if (cert_msg) kfree(cert_msg);
+    if (err == TLS_ERR_CERT || err == -12) {
+        uint8_t alert[2] = { 2, (uint8_t)(err == -12 ? 51 : 42) };
+        serial_printf("[TLS ] REJECTED %s: %s\n", host, g_tls_error);
+        if (c->encrypted_tx) (void)tls_send_raw_record(c, TLS_CT_ALERT, alert, 2);
+    }
+    tls_close(c);
+    if (err_out) *err_out = err;
+    return 0;
+}
+
+/* NewSessionTicket is ignored, KeyUpdate handled; both arrive between application data */
+static int tls_post_handshake_13(TlsConn *c, const uint8_t *p, size_t len)
+{
+    while (len >= 4) {
+        size_t n = ((size_t)p[1] << 16) | ((size_t)p[2] << 8) | p[3];
+        if (n > len - 4) return p[0] == TLS_HS_KEY_UPDATE; /* a split ticket: skip this part */
+        if (p[0] == TLS_HS_KEY_UPDATE) {
+            uint8_t next[32];
+            if (n != 1 || p[4] > 1 || len != 5) return 1;
+            hkdf_expand_label(c->rx_secret, "traffic upd", 0, 0, next, 32);
+            set_keys_13(c, 0, next);
+            if (p[4] == 1) {
+                static const uint8_t ku[5] = { TLS_HS_KEY_UPDATE, 0, 0, 1, 0 };
+                if (tls_send_raw_record(c, TLS_CT_HANDSHAKE, ku, 5) != 0) return 1;
+                hkdf_expand_label(c->tx_secret, "traffic upd", 0, 0, next, 32);
+                set_keys_13(c, 1, next);
+            }
+            return 0;
+        }
+        p += 4 + n;
+        len -= 4 + n;
+    }
+    return 0;
+}
+
+TlsConn *tls_connect_ex(int tcp_sock, const char *sni_host, int allow_tls13, int *err_out)
+{
+    g_tls_error = "handshake failed";
     TlsConn *c = (TlsConn *)kcalloc(1, sizeof(TlsConn));
     if (!c) { if (err_out) *err_out = -1; return 0; }
     c->sock = tcp_sock;
@@ -1098,18 +1279,28 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
     if (!c->hs_buf) { kfree(c); if (err_out) *err_out = -1; return 0; }
     sha256_init(&c->hs_hash);
 
-    uint8_t client_random[32], server_random[32];
+    uint8_t client_random[32], server_random[32], x_priv[32];
     csprng_bytes(client_random, 32);
+    csprng_bytes(x_priv, 32);
 
     /* Build ClientHello */
-    uint8_t ch[512];
+    uint8_t ch[640];
     size_t pos = 4;
     ch[pos++] = 0x03; ch[pos++] = 0x03; /* TLS 1.2 */
     kmemcpy(ch + pos, client_random, 32); pos += 32;
-    ch[pos++] = 0; /* Session ID len = 0 */
+    if (allow_tls13) { /* random session id: middlebox compatibility mode */
+        ch[pos++] = 32;
+        csprng_bytes(ch + pos, 32); pos += 32;
+    } else {
+        ch[pos++] = 0;
+    }
 
-    /* Cipher suites (8 bytes = 4 suites) */
-    put_be16(ch + pos, 8); pos += 2;
+    /* Cipher suites */
+    put_be16(ch + pos, allow_tls13 ? 12 : 8); pos += 2;
+    if (allow_tls13) {
+        put_be16(ch + pos, CS_TLS13_CHACHA20);   pos += 2;
+        put_be16(ch + pos, CS_TLS13_AES128_GCM); pos += 2;
+    }
     put_be16(ch + pos, CS_ECDHE_RSA_CHACHA20);   pos += 2;
     put_be16(ch + pos, CS_ECDHE_ECDSA_CHACHA20); pos += 2;
     put_be16(ch + pos, CS_ECDHE_RSA_AES128_GCM); pos += 2;
@@ -1122,7 +1313,7 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
     pos += 2;
     if (sni_host && sni_host[0]) {
         size_t hlen = kstrlen(sni_host);
-        if (hlen > 120) hlen = 120;
+        if (hlen > 253) hlen = 253;
         put_be16(ch + pos, 0x0000); pos += 2; /* SNI */
         put_be16(ch + pos, (uint16_t)(hlen + 5)); pos += 2;
         put_be16(ch + pos, (uint16_t)(hlen + 3)); pos += 2;
@@ -1142,13 +1333,31 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
     ch[pos++] = 1; ch[pos++] = 0;
     /* Signature algorithms */
     put_be16(ch + pos, 0x000D); pos += 2;
-    put_be16(ch + pos, 10); pos += 2;
-    put_be16(ch + pos, 8); pos += 2;
-    put_be16(ch + pos, 0x0403); pos += 2; /* ecdsa_secp256r1_sha256 */
-    put_be16(ch + pos, 0x0401); pos += 2; /* rsa_pkcs1_sha256 */
-    put_be16(ch + pos, 0x0804); pos += 2; /* rsa_pss_rsae_sha256 */
-    put_be16(ch + pos, 0x0201); pos += 2; /* rsa_pkcs1_sha1 */
+    static const uint16_t sig_algs[] = {
+        0x0403, 0x0503, 0x0603, /* ecdsa_sha256 / 384 / 512 */
+        0x0804, 0x0805, 0x0806, /* rsa_pss_rsae_sha256 / 384 / 512 */
+        0x0401, 0x0501, 0x0601  /* rsa_pkcs1_sha256 / 384 / 512 */
+    };
+    put_be16(ch + pos, sizeof(sig_algs) + 2); pos += 2;
+    put_be16(ch + pos, sizeof(sig_algs)); pos += 2;
+    for (size_t i = 0; i < sizeof(sig_algs) / sizeof(sig_algs[0]); ++i) {
+        put_be16(ch + pos, sig_algs[i]); pos += 2;
+    }
 
+    if (allow_tls13) {
+        static const uint8_t base9[32] = {9};
+        put_be16(ch + pos, 0x002B); pos += 2; /* supported_versions */
+        put_be16(ch + pos, 5); pos += 2;
+        ch[pos++] = 4;
+        put_be16(ch + pos, 0x0304); pos += 2;
+        put_be16(ch + pos, 0x0303); pos += 2;
+        put_be16(ch + pos, 0x0033); pos += 2; /* key_share: X25519 */
+        put_be16(ch + pos, 38); pos += 2;
+        put_be16(ch + pos, 36); pos += 2;
+        put_be16(ch + pos, CURVE_X25519); pos += 2;
+        put_be16(ch + pos, 32); pos += 2;
+        x25519_scalarmult(ch + pos, x_priv, base9); pos += 32;
+    }
     put_be16(ch + ext_len_pos, (uint16_t)(pos - ext_len_pos - 2));
     ch[0] = TLS_HS_CLIENT_HELLO;
     put_be24(ch + 1, (uint32_t)(pos - 4));
@@ -1158,51 +1367,81 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
         tls_close(c); if (err_out) *err_out = -2; return 0;
     }
 
-    /* Receive ServerHello, Certificate, ServerKeyExchange, ServerHelloDone */
+    /* Receive ServerHello, Certificate, ServerKeyExchange, ServerHelloDone - in this order */
     uint16_t curve_id = 0;
     uint8_t server_pub[65];
     size_t server_pub_len = 0;
-    int got_sh = 0, got_ske = 0, got_done = 0;
+    int stage = 0, cert_err = 0;
+    PubKey leaf_key;            /* points into cert_msg */
+    uint8_t *cert_msg = 0;
 
-    while (!got_done) {
+    while (stage < 4) {
         uint8_t mtype = 0, *mbody = 0;
         size_t mlen = 0;
         if (tls_next_handshake_msg(c, &mtype, &mbody, &mlen) != 0) {
+            if (cert_msg) kfree(cert_msg);
             tls_close(c); if (err_out) *err_out = -3; return 0;
         }
         const uint8_t *p = mbody + 4;
         size_t blen = mlen - 4;
+        int ok = 0;
 
-        if (mtype == TLS_HS_SERVER_HELLO && blen >= 38) {
-            kmemcpy(server_random, p + 2, 32);
-            uint8_t sid_len = p[34];
-            if (35 + sid_len + 3 <= blen) {
-                c->cipher = get_be16(p + 35 + sid_len);
-                got_sh = 1;
-            }
-        } else if (mtype == TLS_HS_CERTIFICATE && blen >= 6) {
-            uint32_t c0_len = ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 8) | p[5];
-            if (6 + c0_len <= blen)
-                extract_cert_cn(p + 6, c0_len, c->peer_cn, sizeof(c->peer_cn));
-        } else if (mtype == TLS_HS_SERVER_KEX && blen >= 4) {
-            if (p[0] == 3) { /* named_curve */
-                curve_id = get_be16(p + 1);
-                uint8_t plen = p[3];
-                if (4 + plen <= blen && plen <= sizeof(server_pub)) {
-                    kmemcpy(server_pub, p + 4, plen);
-                    server_pub_len = plen;
-                    got_ske = 1;
+        if (mtype == TLS_HS_SERVER_HELLO && stage == 0) {
+            if (blen >= 38 && get_be16(p) == 0x0303 && 35u + p[34] + 3u <= blen) {
+                kmemcpy(server_random, p + 2, 32);
+                c->cipher = get_be16(p + 35 + p[34]);
+                ok = (c->cipher == CS_ECDHE_RSA_CHACHA20 || c->cipher == CS_ECDHE_ECDSA_CHACHA20 ||
+                      c->cipher == CS_ECDHE_RSA_AES128_GCM || c->cipher == CS_ECDHE_ECDSA_AES128_GCM);
+                stage = 1;
+                uint8_t peer[32];
+                int v = tls_server_hello_13(p, blen, peer);
+                if (v == 1 && allow_tls13) {
+                    kfree(mbody);
+                    return tls_finish_13(c, sni_host, x_priv, peer, err_out);
                 }
+                if (v == 2 && allow_tls13) {    /* HelloRetryRequest: caller reconnects with 1.2 */
+                    kfree(mbody);
+                    tls_close(c); if (err_out) *err_out = TLS_ERR_RETRY12; return 0;
+                }
+                if (v != 0) ok = 0;
+                /* RFC 8446 4.1.3: a 1.3 server marks a forced downgrade in its random */
+                if (allow_tls13 && kmemcmp(server_random + 24, "DOWNGRD", 7) == 0) ok = 0;
             }
-        } else if (mtype == TLS_HS_SERVER_DONE) {
-            got_done = 1;
+        } else if (mtype == TLS_HS_CERTIFICATE && stage == 1) {
+            cert_msg = mbody;
+            mbody = 0;
+            ok = (tls_check_certificate(c, p, blen, sni_host, &leaf_key) == 0);
+            cert_err = !ok;
+            stage = 2;
+        } else if (mtype == TLS_HS_SERVER_KEX && stage == 2) {
+            if (blen >= 4 && p[0] == 3 && 4u + p[3] <= blen && p[3] <= sizeof(server_pub)) {
+                curve_id = get_be16(p + 1);
+                server_pub_len = p[3];
+                kmemcpy(server_pub, p + 4, server_pub_len);
+                ok = tls_check_ske_signature(client_random, server_random, p, 4 + server_pub_len, blen, &leaf_key);
+                if (!ok) {
+                    g_tls_error = "server failed to prove ownership of its certificate";
+                    cert_err = 1;
+                }
+                stage = 3;
+            }
+        } else if (mtype == TLS_HS_SERVER_DONE && stage == 3) {
+            ok = 1;
+            stage = 4;
+        } else if (mtype == TLS_HS_CERT_REQUEST && stage == 3) {
+            ok = 1;             /* no client certificate: ignored as before */
         }
-        kfree(mbody);
+        if (mbody) kfree(mbody);
+        if (!ok) {
+            if (cert_msg) kfree(cert_msg);
+            uint8_t alert[2] = { 2, (uint8_t)(cert_err ? 42 : 47) }; /* bad_certificate / illegal_parameter */
+            (void)tls_send_raw_record(c, TLS_CT_ALERT, alert, 2);
+            if (cert_err)
+                serial_printf("[TLS ] REJECTED %s: %s\n", sni_host ? sni_host : "?", g_tls_error);
+            tls_close(c); if (err_out) *err_out = cert_err ? TLS_ERR_CERT : -4; return 0;
+        }
     }
-
-    if (!got_sh || !got_ske || (curve_id != CURVE_X25519 && curve_id != CURVE_SECP256R1)) {
-        tls_close(c); if (err_out) *err_out = -4; return 0;
-    }
+    kfree(cert_msg);
 
     /* ECDHE Key Exchange */
     uint8_t pre_master[32];
@@ -1226,23 +1465,17 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
         csprng_bytes(priv, 32);
         priv[0] &= 0x7Fu; priv[31] |= 0x01u;
 
-        P256Pt gen = { P256_GX, P256_GY, 0 };
-        P256Pt pub_pt;
-        p256_scalarmult(&pub_pt, priv, &gen);
-
-        P256Pt srv_pt; srv_pt.inf = 0;
-        u256_from_be(&srv_pt.x, server_pub + 1);
-        u256_from_be(&srv_pt.y, server_pub + 33);
-        P256Pt shared_pt;
-        p256_scalarmult(&shared_pt, priv, &srv_pt);
-        u256_to_be(&shared_pt.x, pre_master);
+        uint8_t pub[64], shared[64];
+        if (!p256_mul(pub, priv, 0) || !p256_mul(shared, priv, server_pub + 1)) {
+            tls_close(c); if (err_out) *err_out = -5; return 0;
+        }
+        kmemcpy(pre_master, shared, 32);
 
         cke[0] = TLS_HS_CLIENT_KEX;
         put_be24(cke + 1, 66);
         cke[4] = 65;
         cke[5] = 0x04;
-        u256_to_be(&pub_pt.x, cke + 6);
-        u256_to_be(&pub_pt.y, cke + 38);
+        kmemcpy(cke + 6, pub, 64);
         cke_len = 70;
     } else {
         tls_close(c); if (err_out) *err_out = -5; return 0;
@@ -1263,7 +1496,7 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
     kmemcpy(seed64, server_random, 32);
     kmemcpy(seed64 + 32, client_random, 32);
 
-    int is_chacha = (c->cipher == CS_ECDHE_RSA_CHACHA20 || c->cipher == CS_ECDHE_ECDSA_CHACHA20);
+    int is_chacha = suite_is_chacha(c->cipher);
     c->key_len = is_chacha ? 32 : 16;
     c->iv_len  = is_chacha ? 12 : 4;
     size_t kb_len = 2 * c->key_len + 2 * c->iv_len;
@@ -1308,6 +1541,9 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
             }
             kfree(rec);
             if (ct == TLS_CT_CHANGE_CIPHER) {
+                if (c->hs_len != 0) { /* plaintext must not run into the encrypted phase */
+                    tls_close(c); if (err_out) *err_out = -9; return 0;
+                }
                 got_ccs = 1;
                 c->encrypted_rx = 1;
                 c->seq_rx = 0;
@@ -1317,18 +1553,43 @@ TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
         } else {
             uint8_t mtype = 0, *mbody = 0;
             size_t mlen = 0;
+            hcopy = c->hs_hash;   /* transcript up to, not including, this message */
             if (tls_next_handshake_msg(c, &mtype, &mbody, &mlen) != 0) {
                 tls_close(c); if (err_out) *err_out = -11; return 0;
             }
+            if (mtype == TLS_HS_FINISHED) {
+                sha256_final(&hcopy, hsum);
+                tls_prf_sha256(master, 48, "server finished", hsum, 32, verify, 12);
+                int diff = (mlen != 16);
+                for (size_t i = 0; i < 12 && !diff; ++i) diff |= mbody[4 + i] ^ verify[i];
+                if (diff) {
+                    kfree(mbody);
+                    g_tls_error = "handshake was tampered with (bad Finished)";
+                    serial_printf("[TLS ] REJECTED %s: %s\n", sni_host ? sni_host : "?", g_tls_error);
+                    tls_close(c); if (err_out) *err_out = -12; return 0;
+                }
+                got_sfin = 1;
+            }
             kfree(mbody);
-            if (mtype == TLS_HS_FINISHED) got_sfin = 1;
         }
     }
 
     serial_printf("[TLS ] Handshake OK (%s, CN='%s')\n",
                   tls_cipher_name(c), c->peer_cn[0] ? c->peer_cn : sni_host);
+    g_tls_error = "ok";
     if (err_out) *err_out = 0;
     return c;
+}
+
+TlsConn *tls_connect(int tcp_sock, const char *sni_host, int *err_out)
+{
+    return tls_connect_ex(tcp_sock, sni_host, 1, err_out);
+}
+
+int tls_readable(TlsConn *c, uint32_t timeout_ms)
+{
+    if (c->rx_plain && c->rx_plain_off < c->rx_plain_len) return 1;
+    return net_tcp_readable(c->sock, timeout_ms);
 }
 
 int tls_send(TlsConn *c, const void *data, size_t len)
@@ -1372,6 +1633,12 @@ int tls_recv(TlsConn *c, void *buf, size_t cap)
             kfree(rec);
             return close_notify ? 0 : -1;
         }
+        if (ct == TLS_CT_HANDSHAKE && c->v13) {
+            int bad = tls_post_handshake_13(c, rec, rlen);
+            kfree(rec);
+            if (bad) return -1;
+            continue;
+        }
         if (ct != TLS_CT_APPDATA || rlen == 0) {
             kfree(rec);
             continue;
@@ -1409,6 +1676,8 @@ const char *tls_cipher_name(const TlsConn *c)
         case CS_ECDHE_ECDSA_CHACHA20: return "ECDHE-ECDSA-CHACHA20-POLY1305";
         case CS_ECDHE_RSA_AES128_GCM: return "ECDHE-RSA-AES128-GCM-SHA256";
         case CS_ECDHE_ECDSA_AES128_GCM: return "ECDHE-ECDSA-AES128-GCM-SHA256";
+        case CS_TLS13_CHACHA20:   return "TLS1.3-CHACHA20-POLY1305";
+        case CS_TLS13_AES128_GCM: return "TLS1.3-AES128-GCM-SHA256";
         default: return "TLS1.2";
     }
 }
@@ -1416,4 +1685,9 @@ const char *tls_cipher_name(const TlsConn *c)
 const char *tls_peer_cn(const TlsConn *c)
 {
     return (c && c->peer_cn[0]) ? c->peer_cn : "";
+}
+
+const char *tls_last_error(void)
+{
+    return g_tls_error;
 }

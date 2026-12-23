@@ -1,10 +1,14 @@
-#include "libc.h"
+#include "ted.h"
+#include "umenu.h"
 
-#define WIN_W       780
-#define WIN_H       520
-#define MAX_LINES   180
-#define LINE_CAP    104
-#define VIS_ROWS    24
+#define START_W     784
+#define START_H     524
+#define WIN_W       (g_win.w)
+#define WIN_H       (g_win.h)
+#define BODY_Y      30
+#define BODY_H      (WIN_H - BODY_Y - 28)
+#define CODE_W      (g_view_mode == 0 ? (WIN_W - 24) / 2 : WIN_W - 16) /* half of the window in split view */
+#define VIS_ROWS    ((BODY_H - 12) / ROW_H)
 #define ROW_H       18
 
 #define COL_BG      0x0B1220
@@ -20,58 +24,38 @@
 #define COL_COMM    0x4ADE80
 
 static UWindow g_win;
-static char g_lines[MAX_LINES][LINE_CAP];
-static int  g_line_cnt = 1;
-static int  g_cur_ln = 0;
-static int  g_cur_col = 0;
-static int  g_scroll = 0;
 static int  g_view_mode = 0; /* 0 = Split, 1 = Code only, 2 = Preview only */
-static int  g_dirty = 0;
 static char g_path[128] = "/home/page.html";
-static char g_status[80] = "Live-Vorschau aktiv";
 static int  g_running = 1;
-static int  g_picker = 0;
-static char g_pick_paths[16][128];
-static int  g_pick_cnt = 0;
 
-static void scan_picker_files(void)
-{
-    g_pick_cnt = 0;
-    const char *dirs[2] = { "/home", "/disk" };
-    for (int d = 0; d < 2; ++d) {
-        DirEntry ents[24];
-        int n = sys_readdir(dirs[d], ents, 24);
-        for (int i = 0; i < n && g_pick_cnt < 16; ++i) {
-            if (ents[i].type == 1) {
-                snprintf(g_pick_paths[g_pick_cnt++], 128, "%s/%s", dirs[d], ents[i].name);
-            }
-        }
-    }
-}
-
-typedef struct {
-    int32_t x, y, w, h;
-    const char *label;
-    uint32_t accent;
-} Btn;
-
-static const Btn g_btns[15] = {
-    {   6, 8, 36, 24, "Neu",       0x64748B },
-    {  45, 8, 46, 24, "Laden",     0x38BDF8 },
-    {  94, 8, 76, 24, "Speichern", 0x34D399 },
-    { 174, 8, 32, 24, "+H1",       0x60A5FA },
-    { 209, 8, 28, 24, "+P",        0x60A5FA },
-    { 240, 8, 42, 24, "+Btn",      0xF472B6 },
-    { 285, 8, 46, 24, "+Link",     0x2DD4BF },
-    { 334, 8, 46, 24, "+List",     0xA78BFA },
-    { 383, 8, 32, 24, "+HR",       0x94A3B8 },
-    { 419, 8, 34, 24, "Kop",       0x38BDF8 },
-    { 456, 8, 40, 24, "Einf",      0xFBBF24 },
-    { 500, 8, 66, 24, "Ansicht",   0x38BDF8 },
-    { 570, 8, 68, 24, "Vorlage",   0xFBBF24 },
-    { 642, 8, 62, 24, "Hoch",      0x475569 },
-    { 708, 8, 64, 24, "Runter",    0x475569 }
+enum { M_NEW = 1, M_OPEN, M_SAVE, M_SAVEAS, M_TPL1, M_TPL2, M_QUIT, M_UNDO, M_REDO, M_CUT, M_COPY, M_PASTE, M_ALL,
+       M_H1, M_P, M_BTN, M_LINK, M_LIST, M_HR, M_SPLIT, M_CODE, M_PREVIEW };
+static const MbItem m_file[] = {
+    { "Neu", 0, M_NEW }, { "Öffnen ...", 0, M_OPEN }, { "Speichern", "Strg+S", M_SAVE }, { "Speichern unter ...", 0, M_SAVEAS }, { "-", 0, 0 },
+    { "Vorlage: Seite", 0, M_TPL1 }, { "Vorlage: Visitenkarte", 0, M_TPL2 }, { "-", 0, 0 }, { "Beenden", "Esc", M_QUIT }, { 0, 0, 0 }
 };
+static const MbItem m_edit[] = {
+    { "Rückgängig", "Strg+Z", M_UNDO }, { "Wiederholen", "Strg+Y", M_REDO }, { "-", 0, 0 },
+    { "Ausschneiden", "Strg+X", M_CUT }, { "Kopieren", "Strg+C", M_COPY }, { "Einfügen", "Strg+V", M_PASTE }, { "-", 0, 0 },
+    { "Alles markieren", "Strg+A", M_ALL }, { 0, 0, 0 }
+};
+static const MbItem m_insert[] = {
+    { "Überschrift", "h1", M_H1 }, { "Absatz", "p", M_P }, { "Schaltfläche", "button", M_BTN }, { "Link", "a", M_LINK },
+    { "Liste", "ul", M_LIST }, { "Trennlinie", "hr", M_HR }, { 0, 0, 0 }
+};
+static const MbItem m_view[] = { { "Code und Vorschau", 0, M_SPLIT }, { "Nur Code", 0, M_CODE }, { "Nur Vorschau", 0, M_PREVIEW }, { 0, 0, 0 } };
+static const MbMenu g_menus[] = { { "Datei", m_file }, { "Bearbeiten", m_edit }, { "Element", m_insert }, { "Ansicht", m_view }, { 0, 0 } };
+
+static int menu_state(int cmd)
+{
+    if (cmd >= M_SPLIT) return g_view_mode == cmd - M_SPLIT ? MB_CHECK : 0;
+    if (g_view_mode == 2 && cmd >= M_UNDO && cmd <= M_HR) return MB_OFF;
+    if (cmd == M_UNDO) return g_ed.at ? 0 : MB_OFF;
+    if (cmd == M_REDO) return g_ed.at < g_ed.ops ? 0 : MB_OFF;
+    if (cmd == M_CUT || cmd == M_COPY) return g_ed.n ? 0 : MB_OFF;
+    if (cmd == M_PASTE) return sys_clip_get(0, 0) > 0 ? 0 : MB_OFF;
+    return 0;
+}
 
 static int pt_in(int32_t px, int32_t py, int32_t rx, int32_t ry, int32_t rw, int32_t rh)
 {
@@ -92,40 +76,6 @@ static int ci_starts(const char *s, const char *lit)
     return 1;
 }
 
-static void clear_doc(void)
-{
-    memset(g_lines, 0, sizeof(g_lines));
-    g_line_cnt = 1;
-    g_cur_ln = 0;
-    g_cur_col = 0;
-    g_scroll = 0;
-}
-
-static void load_text(const char *txt, size_t len)
-{
-    clear_doc();
-    size_t i = 0;
-    while (i < len && g_line_cnt <= MAX_LINES) {
-        int ln = g_line_cnt - 1;
-        int col = 0;
-        while (i < len && txt[i] != '\n') {
-            char c = txt[i++];
-            if (c == '\r') continue;
-            if (c == '\t') c = ' ';
-            if (col + 1 < LINE_CAP) g_lines[ln][col++] = c;
-        }
-        g_lines[ln][col] = '\0';
-        if (i < len && txt[i] == '\n') {
-            i++;
-            if (g_line_cnt < MAX_LINES) g_line_cnt++;
-        }
-    }
-    g_cur_ln = 0;
-    g_cur_col = 0;
-    g_scroll = 0;
-    g_dirty = 0;
-}
-
 static void load_template(int kind)
 {
     static const char tmpl0[] =
@@ -139,8 +89,8 @@ static void load_template(int kind)
         "  <hr>\n"
         "  <h2>Features</h2>\n"
         "  <ul>\n"
-        "    <li>Syntax-Highlighting fuer Tags &amp; Strings</li>\n"
-        "    <li>Snippet-Buttons (+H1, +P, +Btn, +Link)</li>\n"
+        "    <li>Syntax-Highlighting für Tags &amp; Strings</li>\n"
+        "    <li>Bausteine im Menü Element</li>\n"
         "    <li>Speichern auf /home oder /disk</li>\n"
         "  </ul>\n"
         "  <p><a href=\"file:///home/welcome.html\">Zur Startseite</a></p>\n"
@@ -164,226 +114,66 @@ static void load_template(int kind)
         "</body>\n"
         "</html>\n";
     const char *src = (kind % 2 == 0) ? tmpl0 : tmpl1;
-    load_text(src, strlen(src));
-    snprintf(g_status, sizeof(g_status), "HTML-Vorlage geladen");
+    te_goto(&g_ed, 0, 0);
+    g_ed.anc = g_ed.n;
+    (void)te_insert(&g_ed, src, (int)strlen(src)); /* one step, Undo brings the old text back */
+    te_goto(&g_ed, 0, 0);
+    te_show(&g_ed);
+    snprintf(g_status, sizeof(g_status), "HTML-Vorlage geladen (Undo = zurück)");
 }
 
 static int load_html_file(const char *path)
 {
-    int fd = sys_open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    char *buf = (char *)malloc(16384);
-    if (!buf) { sys_close(fd); return -1; }
-    size_t tot = 0;
-    while (tot + 1 < 16384) {
-        int64_t r = sys_read(fd, buf + tot, 16383 - tot);
-        if (r <= 0) break;
-        tot += (size_t)r;
-    }
-    sys_close(fd);
-    buf[tot] = '\0';
-    strncpy(g_path, path, sizeof(g_path) - 1);
-    g_path[sizeof(g_path) - 1] = '\0';
-    load_text(buf, tot);
-    free(buf);
-    snprintf(g_status, sizeof(g_status), "Geladen: %s (%u B)", g_path, (unsigned)tot);
-    return 0;
-}
-
-static int save_html_file(const char *path)
-{
-    int fd = sys_open(path, O_WRONLY | O_CREAT | O_TRUNC);
-    if (fd < 0) {
-        snprintf(g_status, sizeof(g_status), "Speicherfehler: %s", path);
-        return -1;
-    }
-    size_t bytes = 0;
-    for (int i = 0; i < g_line_cnt; ++i) {
-        size_t l = strlen(g_lines[i]);
-        if (l > 0) {
-            sys_write(fd, g_lines[i], l);
-            bytes += l;
-        }
-        if (i + 1 < g_line_cnt) {
-            sys_write(fd, "\n", 1);
-            bytes += 1;
-        }
-    }
-    sys_close(fd);
-    g_dirty = 0;
-    snprintf(g_status, sizeof(g_status), "Gespeichert: %s (%u B)", path, (unsigned)bytes);
-    return 0;
-}
-
-static void cycle_open_html(void)
-{
-    static const char *cands[4] = {
-        "/home/page.html", "/home/welcome.html", "/home/dokument.html", "/disk/page.html"
-    };
-    static int idx = 0;
-    for (int t = 0; t < 4; ++t) {
-        idx = (idx + 1) % 4;
-        if (load_html_file(cands[idx]) == 0) return;
-    }
-    load_template(0);
-}
-
-static void ensure_cursor_visible(void)
-{
-    if (g_cur_ln < 0) g_cur_ln = 0;
-    if (g_cur_ln >= g_line_cnt) g_cur_ln = g_line_cnt - 1;
-    int len = (int)strlen(g_lines[g_cur_ln]);
-    if (g_cur_col < 0) g_cur_col = 0;
-    if (g_cur_col > len) g_cur_col = len;
-    if (g_cur_ln < g_scroll) g_scroll = g_cur_ln;
-    if (g_cur_ln >= g_scroll + VIS_ROWS) g_scroll = g_cur_ln - VIS_ROWS + 1;
-    if (g_scroll < 0) g_scroll = 0;
+    int rc = ted_load(path);
+    if (rc == 0) snprintf(g_path, sizeof(g_path), "%s", path);
+    return rc;
 }
 
 static void insert_snippet_line(const char *snippet)
 {
-    if (g_line_cnt >= MAX_LINES) return;
-    int dst = g_cur_ln + 1;
-    if (g_lines[g_cur_ln][0] == '\0') {
-        snprintf(g_lines[g_cur_ln], LINE_CAP, "%s", snippet);
-        g_cur_col = (int)strlen(g_lines[g_cur_ln]);
-    } else {
-        for (int i = g_line_cnt; i > dst; --i) {
-            memcpy(g_lines[i], g_lines[i - 1], LINE_CAP);
-        }
-        g_line_cnt++;
-        snprintf(g_lines[dst], LINE_CAP, "%s", snippet);
-        g_cur_ln = dst;
-        g_cur_col = (int)strlen(g_lines[dst]);
-    }
-    g_dirty = 1;
-    ensure_cursor_visible();
+    char t[160];
+    int a = te_line_start(&g_ed, g_ed.cur), e = te_line_end(&g_ed, g_ed.cur);
+    snprintf(t, sizeof(t), a == e ? "%s" : "\n%s", snippet);
+    te_goto(&g_ed, e, 0);
+    (void)te_insert(&g_ed, t, (int)strlen(t));
+    te_show(&g_ed);
 }
 
-static void copy_cur_line(int cut)
+static void after_edit(void)
 {
-    const char *ln = g_lines[g_cur_ln];
-    int n = sys_clip_set(ln, strlen(ln));
-    if (cut) {
-        g_lines[g_cur_ln][0] = '\0';
-        g_cur_col = 0;
-        g_dirty = 1;
-        snprintf(g_status, sizeof(g_status), "Zeile ausgeschnitten (%d B)", n);
-    } else {
-        snprintf(g_status, sizeof(g_status), "Zeile kopiert (%d B)", n);
-    }
+    ted_sync();
+    if (g_ed.full) snprintf(g_status, sizeof(g_status), "Kein Platz mehr");
 }
 
-static void handle_key(uint32_t key);
+static void save_page(void) { (void)ted_save_as(g_path, sizeof(g_path), g_path); }
 
-static void paste_from_clip(void)
+static void dialog_result(int what, const char *path)
 {
-    char cbuf[1024];
-    int n = sys_clip_get(cbuf, sizeof(cbuf));
-    if (n <= 0) {
-        snprintf(g_status, sizeof(g_status), "Zwischenablage leer");
-        return;
+    if (what == 2) {
+        (void)ted_save_as(g_path, sizeof(g_path), path);
+    } else if (what == 1 && ted_may_discard(2)) {
+        if (load_html_file(path) == 0) g_dlg = 0;
+        after_edit();
     }
-    for (int i = 0; i < n; ++i) {
-        if (cbuf[i] == '\r') continue;
-        if (cbuf[i] == '\n' || (cbuf[i] >= 32 && cbuf[i] < 127)) {
-            handle_key((uint32_t)(uint8_t)cbuf[i]);
-        }
-    }
-    snprintf(g_status, sizeof(g_status), "Eingefuegt (%d B)", n);
 }
 
 static void handle_key(uint32_t key)
 {
-    if (key == 27) { g_running = 0; return; }
-    if (key == 3 || key == 24) {
-        copy_cur_line(key == 24);
+    char path[128];
+    if (g_dlg) { int r = ted_dlg_key(key, path, sizeof(path)); if (r) dialog_result(r, path); return; }
+    if (key == 27) {
+        if (ted_may_discard(3)) g_running = 0;
         return;
     }
-    if (key == 22 && g_view_mode != 2) {
-        paste_from_clip();
+    g_ask = 0;
+    if (key == KEY_CTRL_S) { save_page(); return; }
+    if (g_view_mode == 2) {
+        if (key == KEY_UP) te_scroll(&g_ed, -1);
+        else if (key == KEY_DOWN) te_scroll(&g_ed, 1);
         return;
     }
-    if (key == KEY_UP) {
-        if (g_view_mode == 2) { if (g_scroll > 0) g_scroll--; return; }
-        if (g_cur_ln > 0) g_cur_ln--;
-        ensure_cursor_visible();
-        return;
-    }
-    if (key == KEY_DOWN) {
-        if (g_view_mode == 2) { if (g_scroll + 1 < g_line_cnt) g_scroll++; return; }
-        if (g_cur_ln + 1 < g_line_cnt) g_cur_ln++;
-        ensure_cursor_visible();
-        return;
-    }
-    if (g_view_mode == 2) return;
-
-    if (key == KEY_LEFT) {
-        if (g_cur_col > 0) g_cur_col--;
-        else if (g_cur_ln > 0) { g_cur_ln--; g_cur_col = (int)strlen(g_lines[g_cur_ln]); }
-        ensure_cursor_visible();
-        return;
-    }
-    if (key == KEY_RIGHT) {
-        int len = (int)strlen(g_lines[g_cur_ln]);
-        if (g_cur_col < len) g_cur_col++;
-        else if (g_cur_ln + 1 < g_line_cnt) { g_cur_ln++; g_cur_col = 0; }
-        ensure_cursor_visible();
-        return;
-    }
-    if (key == '\b' || key == 127) {
-        if (g_cur_col > 0) {
-            char *ln = g_lines[g_cur_ln];
-            size_t len = strlen(ln);
-            memmove(ln + g_cur_col - 1, ln + g_cur_col, len - (size_t)g_cur_col + 1);
-            g_cur_col--;
-            g_dirty = 1;
-        } else if (g_cur_ln > 0) {
-            char *prev = g_lines[g_cur_ln - 1];
-            char *cur = g_lines[g_cur_ln];
-            size_t plen = strlen(prev), clen = strlen(cur);
-            if (plen + clen + 1 < LINE_CAP) {
-                memcpy(prev + plen, cur, clen + 1);
-                for (int i = g_cur_ln; i + 1 < g_line_cnt; ++i) {
-                    memcpy(g_lines[i], g_lines[i + 1], LINE_CAP);
-                }
-                g_line_cnt--;
-                g_cur_ln--;
-                g_cur_col = (int)plen;
-                g_dirty = 1;
-            }
-        }
-        ensure_cursor_visible();
-        return;
-    }
-    if (key == '\n' || key == '\r') {
-        if (g_line_cnt >= MAX_LINES) return;
-        for (int i = g_line_cnt; i > g_cur_ln + 1; --i) {
-            memcpy(g_lines[i], g_lines[i - 1], LINE_CAP);
-        }
-        g_line_cnt++;
-        char *cur = g_lines[g_cur_ln];
-        char *nxt = g_lines[g_cur_ln + 1];
-        size_t tail = strlen(cur + g_cur_col);
-        memcpy(nxt, cur + g_cur_col, tail + 1);
-        cur[g_cur_col] = '\0';
-        g_cur_ln++;
-        g_cur_col = 0;
-        g_dirty = 1;
-        ensure_cursor_visible();
-        return;
-    }
-    if (key >= 32 && key < 127) {
-        char *ln = g_lines[g_cur_ln];
-        size_t len = strlen(ln);
-        if (len + 1 < LINE_CAP) {
-            memmove(ln + g_cur_col + 1, ln + g_cur_col, len - (size_t)g_cur_col + 1);
-            ln[g_cur_col] = (char)key;
-            g_cur_col++;
-            g_dirty = 1;
-            ensure_cursor_visible();
-        }
-    }
+    if (!ted_clip_key(&g_ed, key)) (void)te_key(&g_ed, key);
+    after_edit();
 }
 
 static void draw_html_code_line(int32_t x, int32_t y, const char *s, int max_cols)
@@ -424,8 +214,10 @@ static size_t collect_html(char *out, size_t cap)
     size_t pos = 0;
     for (int i = 0; i < g_line_cnt && pos + 2 < cap; ++i) {
         size_t l = strlen(g_lines[i]);
+        const char *ln = ted_latin(g_lines[i]);
+        if (l > 511) { /* very long line: raw, only for the preview */ ln = g_lines[i]; } else l = strlen(ln);
         if (pos + l + 2 >= cap) l = cap - pos - 2;
-        memcpy(out + pos, g_lines[i], l);
+        memcpy(out + pos, ln, l);
         pos += l;
         out[pos++] = '\n';
     }
@@ -446,7 +238,7 @@ static void render_html_preview(int32_t px, int32_t py, int32_t pw, int32_t ph)
     uwin_circle(&g_win, px + 26, py + 13, 4, 0xF59E0B);
     uwin_circle(&g_win, px + 38, py + 13, 4, 0x22C55E);
 
-    static char full[20480];
+    static char full[65536];
     collect_html(full, sizeof(full));
 
     char title[48] = "Live Preview";
@@ -611,56 +403,48 @@ static void render_ui(void)
 {
     uwin_clear(&g_win, COL_BG);
 
-    /* Toolbar */
-    uwin_rect(&g_win, 0, 0, WIN_W, 38, COL_TOPBAR);
-    uwin_rect(&g_win, 0, 38, WIN_W, 1, COL_BORDER);
-    for (int i = 0; i < 15; ++i) {
-        const char *lbl = g_btns[i].label;
-        if (i == 11) {
-            lbl = (g_view_mode == 0) ? "Split" : (g_view_mode == 1 ? "Code" : "Preview");
-        }
-        uwin_rect(&g_win, g_btns[i].x, g_btns[i].y, g_btns[i].w, g_btns[i].h, 0x1E293B);
-        uwin_rect_outline(&g_win, g_btns[i].x, g_btns[i].y, g_btns[i].w, g_btns[i].h, g_btns[i].accent);
-        int tw = (int)strlen(lbl) * 8;
-        int tx = g_btns[i].x + (g_btns[i].w - tw) / 2;
-        if (tx < g_btns[i].x + 2) tx = g_btns[i].x + 2;
-        uwin_text(&g_win, tx, g_btns[i].y + 8, 0xF1F5F9, 1, lbl);
-    }
-
-    int32_t body_y = 44;
-    int32_t body_h = WIN_H - 72;
+    int32_t body_y = BODY_Y;
+    int32_t body_h = BODY_H;
 
     if (g_view_mode != 2) {
         int32_t cx = 8;
-        int32_t cw = (g_view_mode == 0) ? 380 : (WIN_W - 16);
+        int32_t cw = CODE_W;
         uwin_rect(&g_win, cx, body_y, cw, body_h, COL_CODE_BG);
         uwin_rect_outline(&g_win, cx, body_y, cw, body_h, COL_TAG);
         uwin_rect(&g_win, cx + 1, body_y + 1, 30, body_h - 2, COL_GUTTER);
 
         int max_cols = (cw - 40) / 8;
+        if (max_cols > 200) max_cols = 200;
+        g_ed.rows = VIS_ROWS;
+        g_ed.cols = max_cols;
+        if (g_ed.top >= g_line_cnt) g_ed.top = g_line_cnt - 1;
+        int pos = te_line_pos(&g_ed, g_ed.top);
         for (int r = 0; r < VIS_ROWS; ++r) {
-            int ln = g_scroll + r;
+            int ln = g_ed.top + r;
             if (ln >= g_line_cnt) break;
             int32_t ry = body_y + 8 + r * ROW_H;
-            if (ln == g_cur_ln) {
+            if (ln == g_cur_ln)
                 uwin_rect(&g_win, cx + 32, ry - 2, cw - 34, ROW_H, COL_CUR_LN);
-            }
             char lnum[6];
             snprintf(lnum, sizeof(lnum), "%3d", ln + 1);
             uwin_text(&g_win, cx + 3, ry + 3, COL_MUTED, 1, lnum);
-            draw_html_code_line(cx + 36, ry + 3, g_lines[ln], max_cols);
-
+            char vis[204];
+            int sa, sb;
+            (void)te_view(&g_ed, pos, vis, sizeof(vis), &sa, &sb);
+            if (sb > sa) uwin_rect(&g_win, cx + 36 + sa * 8, ry - 2, (sb - sa) * 8, ROW_H, 0x1E4A8A);
+            draw_html_code_line(cx + 36, ry + 3, vis, max_cols);
             if (ln == g_cur_ln) {
-                int cpos = g_cur_col;
-                if (cpos > max_cols) cpos = max_cols;
-                uwin_rect(&g_win, cx + 36 + cpos * 8, ry + 1, 2, 13, COL_TAG);
+                int cpos = te_col_of(&g_ed, g_ed.cur) - g_ed.left;
+                if (cpos >= 0 && cpos <= max_cols)
+                    uwin_rect(&g_win, cx + 36 + cpos * 8 - 1, ry, 2, 14, 0xFFFFFF);
             }
+            pos = te_line_end(&g_ed, pos) + 1;
         }
     }
 
     if (g_view_mode != 1) {
-        int32_t px = (g_view_mode == 0) ? 396 : 8;
-        int32_t pw = (g_view_mode == 0) ? (WIN_W - 404) : (WIN_W - 16);
+        int32_t px = (g_view_mode == 0) ? CODE_W + 16 : 8;
+        int32_t pw = WIN_W - 8 - px;
         render_html_preview(px, body_y, pw, body_h);
     }
 
@@ -668,157 +452,119 @@ static void render_ui(void)
     uwin_rect(&g_win, 0, WIN_H - 24, WIN_W, 24, COL_TOPBAR);
     uwin_rect(&g_win, 0, WIN_H - 24, WIN_W, 1, COL_BORDER);
     char foot[128];
-    snprintf(foot, sizeof(foot), "%s%s | Z:%d/%d | %s | ESC: Exit",
-             g_path, g_dirty ? "*" : "", g_cur_ln + 1, g_line_cnt, g_status);
-    foot[95] = '\0';
+    snprintf(foot, sizeof(foot), "%s%s | Z:%d/%d | %s | Esc beendet",
+             g_path, te_dirty(&g_ed) ? "*" : "", g_cur_ln + 1, g_line_cnt, g_status);
     uwin_text(&g_win, 10, WIN_H - 16, 0xCBD5E1, 1, foot);
 
-    if (g_picker) {
-        int32_t px = 170, py = 74, pw = 440, ph = 370;
-        uwin_rect(&g_win, px + 4, py + 4, pw, ph, 0x020617);
-        uwin_rect(&g_win, px, py, pw, ph, 0x131F36);
-        uwin_rect_outline(&g_win, px, py, pw, ph, 0x38BDF8);
-        uwin_text(&g_win, px + 14, py + 12, 0x38BDF8, 1, "HTML/Datei waehlen oder auf /disk sichern");
-        uwin_rect(&g_win, px + pw - 28, py + 8, 20, 18, 0x7F1D1D);
-        uwin_text(&g_win, px + pw - 22, py + 13, 0xFFFFFF, 1, "x");
-        for (int i = 0; i < g_pick_cnt && i < 12; ++i) {
-            int32_t ry = py + 38 + i * 24;
-            uwin_rect(&g_win, px + 12, ry, pw - 24, 21, 0x1E293B);
-            uwin_rect_outline(&g_win, px + 12, ry, pw - 24, 21, 0x334155);
-            uwin_text(&g_win, px + 20, ry + 7, 0xE2E8F0, 1, g_pick_paths[i]);
-        }
-        uwin_rect(&g_win, px + 12, py + ph - 34, 200, 24, 0x065F46);
-        uwin_rect_outline(&g_win, px + 12, py + ph - 34, 200, 24, 0x34D399);
-        uwin_text(&g_win, px + 32, py + ph - 26, 0xFFFFFF, 1, "Save /disk/page.html");
-        uwin_rect(&g_win, px + 224, py + ph - 34, 140, 24, 0x1E293B);
-        uwin_rect_outline(&g_win, px + 224, py + ph - 34, 140, 24, 0x64748B);
-        uwin_text(&g_win, px + 252, py + ph - 26, 0xE2E8F0, 1, "Abbrechen");
-    }
+    um_draw(&g_win);
+    ted_dlg_draw(&g_win);
 
     uwin_flush(&g_win);
 }
 
+static void command(int cmd)
+{
+    static const char *const parts[6] = {
+        "  <h1>Neue Überschrift</h1>", "  <p>Neuer Absatz mit <b>Text</b>.</p>", "  <button>Aktion</button>",
+        "  <p><a href=\"file:///home/welcome.html\">Link</a></p>", "  <ul><li>Punkt 1</li><li>Punkt 2</li></ul>", "  <hr>"
+    };
+    if (cmd != M_NEW && cmd != M_QUIT) g_ask = 0;
+    if (cmd == M_NEW) {
+        if (ted_may_discard(1)) {
+            static const char fresh[] = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"></head><body>\n<h1>Titel</h1>\n<p>Text</p>\n</body></html>\n";
+            (void)te_set(&g_ed, fresh, (int)sizeof(fresh) - 1);
+            snprintf(g_path, sizeof(g_path), "/home/page.html");
+            snprintf(g_status, sizeof(g_status), "Neues HTML-Dokument");
+        }
+    } else if (cmd == M_OPEN || cmd == M_SAVEAS) {
+        ted_dlg_open(g_path);
+    } else if (cmd == M_SAVE) {
+        save_page();
+    } else if (cmd == M_TPL1 || cmd == M_TPL2) {
+        load_template(cmd - M_TPL1);
+    } else if (cmd == M_QUIT) {
+        if (ted_may_discard(3)) g_running = 0;
+    } else if (cmd >= M_H1 && cmd <= M_HR) {
+        insert_snippet_line(parts[cmd - M_H1]);
+    } else if (cmd >= M_SPLIT) {
+        g_view_mode = cmd - M_SPLIT;
+    } else if (cmd >= M_UNDO && cmd <= M_ALL) {
+        static const uint8_t keys[6] = { 26, 25, 24, 3, 22, 1 };
+        handle_key(keys[cmd - M_UNDO]);
+    }
+    after_edit();
+}
+
 static void handle_mouse(int32_t mx, int32_t my)
 {
-    static int tmpl_idx = 0;
-    if (g_picker) {
-        int32_t px = 170, py = 74, pw = 440, ph = 370;
-        if (pt_in(mx, my, px + pw - 28, py + 8, 20, 18) || pt_in(mx, my, px + 224, py + ph - 34, 140, 24)) {
-            g_picker = 0; return;
-        }
-        if (pt_in(mx, my, px + 12, py + ph - 34, 200, 24)) {
-            strncpy(g_path, "/disk/page.html", sizeof(g_path) - 1);
-            save_html_file(g_path);
-            g_picker = 0; return;
-        }
-        for (int i = 0; i < g_pick_cnt && i < 12; ++i) {
-            if (pt_in(mx, my, px + 12, py + 38 + i * 24, pw - 24, 21)) {
-                load_html_file(g_pick_paths[i]);
-                g_picker = 0; return;
-            }
-        }
+    if (g_dlg) {
+        char path[128];
+        int r = ted_dlg_click(&g_win, mx, my, path, sizeof(path));
+        if (r) dialog_result(r, path);
         return;
     }
 
-    for (int i = 0; i < 15; ++i) {
-        if (pt_in(mx, my, g_btns[i].x, g_btns[i].y, g_btns[i].w, g_btns[i].h)) {
-            if (i == 0) {
-                clear_doc();
-                snprintf(g_lines[0], LINE_CAP, "<!DOCTYPE html>");
-                snprintf(g_lines[1], LINE_CAP, "<html><body><h1>Titel</h1><p>Text</p></body></html>");
-                g_line_cnt = 2;
-                g_dirty = 1;
-                snprintf(g_status, sizeof(g_status), "Neues HTML-Dokument");
-            } else if (i == 1) {
-                scan_picker_files();
-                if (g_pick_cnt > 0) g_picker = 1;
-                else cycle_open_html();
-            } else if (i == 2) {
-                save_html_file(g_path);
-            } else if (i == 3) {
-                insert_snippet_line("  <h1>Neue Ueberschrift</h1>");
-            } else if (i == 4) {
-                insert_snippet_line("  <p>Neuer Absatz mit <b>Text</b>.</p>");
-            } else if (i == 5) {
-                insert_snippet_line("  <button>Aktion</button>");
-            } else if (i == 6) {
-                insert_snippet_line("  <p><a href=\"file:///home/welcome.html\">Link</a></p>");
-            } else if (i == 7) {
-                insert_snippet_line("  <ul><li>Punkt 1</li><li>Punkt 2</li></ul>");
-            } else if (i == 8) {
-                insert_snippet_line("  <hr>");
-            } else if (i == 9) {
-                copy_cur_line(0);
-            } else if (i == 10) {
-                if (g_view_mode != 2) paste_from_clip();
-            } else if (i == 11) {
-                g_view_mode = (g_view_mode + 1) % 3;
-            } else if (i == 12) {
-                tmpl_idx++;
-                load_template(tmpl_idx);
-            } else if (i == 13) {
-                if (g_scroll > 0) g_scroll--;
-            } else if (i == 14) {
-                if (g_scroll + 1 < g_line_cnt) g_scroll++;
-            }
-            return;
-        }
-    }
-
     if (g_view_mode != 2) {
-        int32_t cw = (g_view_mode == 0) ? 380 : (WIN_W - 16);
-        if (pt_in(mx, my, 40, 46, cw - 34, WIN_H - 76)) {
-            int r = (my - 52) / ROW_H;
-            int ln = g_scroll + r;
-            if (ln >= g_line_cnt) ln = g_line_cnt - 1;
-            if (ln < 0) ln = 0;
-            g_cur_ln = ln;
-            int col = (mx - 44 + 4) / 8;
-            int len = (int)strlen(g_lines[ln]);
-            if (col < 0) col = 0;
-            if (col > len) col = len;
-            g_cur_col = col;
+        int32_t cw = CODE_W;
+        if (pt_in(mx, my, 40, BODY_Y + 2, cw - 34, BODY_H - 4)) {
+            te_mouse_down(&g_ed, (my - BODY_Y - 6) < 0 ? 0 : (my - BODY_Y - 6) / ROW_H, mx < 44 ? 0 : (mx - 44 + 4) / 8, sys_uptime());
+            g_cur_ln = te_line_of(&g_ed, g_ed.cur);
         }
     }
 }
 
 int main(int argc, char **argv)
 {
-    if (uwin_open(&g_win, "MariniOS HTML Studio", WIN_W, WIN_H) < 0) {
+    if (uwin_open(&g_win, "MariniOS HTML Studio", START_W, START_H) < 0) {
         printf("htmled: cannot open GUI window\n");
         return 1;
     }
 
+    uwin_all_keys = 1;
+    uwin_resizable(&g_win, 480, 260);
+    um_init(g_menus, menu_state);
+    te_init(&g_ed, TED_MAX);
+    g_ed.indent = 1;
+
     if (argc > 1 && argv[1] && argv[1][0]) {
         if (load_html_file(argv[1]) != 0) {
             load_template(0);
-            strncpy(g_path, argv[1], sizeof(g_path) - 1);
+            snprintf(g_path, sizeof(g_path), "%s", argv[1]);
         }
     } else if (load_html_file("/home/page.html") != 0) {
         load_template(0);
     }
 
+    ted_sync();
     render_ui();
 
     while (g_running) {
         WinEvent ev;
         int dirty = 0;
         while (uwin_poll(&g_win, &ev) == 1) {
+            int cmd = g_dlg && ev.type != EV_RESIZE ? MB_NONE : um_event(&g_win, &ev);
+            if (cmd > 0) command(cmd);
+            if (cmd != MB_NONE) { dirty = 1; continue; }
+            if (ev.type == EV_RESIZE) { dirty = 1; continue; }
             if (ev.type == EV_CLOSE) {
                 g_running = 0;
                 break;
             } else if (ev.type == EV_KEY) {
-                if (g_picker && ev.key == 27) { g_picker = 0; dirty = 1; continue; }
                 handle_key(ev.key);
                 dirty = 1;
             } else if (ev.type == EV_WHEEL) {
-                g_scroll -= ev.y * 2;
-                if (g_scroll < 0) g_scroll = 0;
-                if (g_scroll >= g_line_cnt) g_scroll = (g_line_cnt > 0) ? (g_line_cnt - 1) : 0;
+                if (g_dlg) ted_dlg_wheel(ev.y); else te_scroll(&g_ed, -ev.y * 3);
                 dirty = 1;
             } else if (ev.type == EV_MOUSE && ev.btn) {
                 handle_mouse(ev.x, ev.y);
                 dirty = 1;
+            } else if (ev.type == EV_MOVE && g_ed.drag) {
+                int32_t dx = ev.x - 44 + 4, dy = ev.y - BODY_Y - 6;
+                te_mouse_drag(&g_ed, dy < 0 ? -1 : dy / ROW_H, dx < 0 ? (g_ed.left ? -1 : 0) : dx / 8);
+                g_cur_ln = te_line_of(&g_ed, g_ed.cur);
+                dirty = 1;
+            } else if (ev.type == EV_UP) {
+                te_mouse_up(&g_ed);
             }
         }
         if (dirty && g_running) render_ui();

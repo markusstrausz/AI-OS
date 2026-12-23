@@ -66,8 +66,8 @@ static int ends_with_ci(const char *s, const char *sfx)
 
 static void scan_dir_wavs(const char *dir)
 {
-    DirEntry ents[24];
-    int n = sys_readdir(dir, ents, 24);
+    static DirEntry ents[200];
+    int n = sys_readdir(dir, ents, 200);
     for (int i = 0; i < n && g_list_count < MAX_PLAYLIST; ++i) {
         if (ents[i].type == 1 && ends_with_ci(ents[i].name, ".wav")) {
             PlaylistItem *it = &g_list[g_list_count++];
@@ -106,6 +106,7 @@ static void build_playlist(const char *arg_path)
 
     scan_dir_wavs("/home");
     scan_dir_wavs("/disk");
+    scan_dir_wavs("/usb");
     scan_dir_wavs("/ramdisk");
 }
 

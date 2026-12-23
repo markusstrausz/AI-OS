@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#define PCI_MAX_DEVICES 48
+#define PCI_MAX_DEVICES 256
 
 typedef struct {
     uint8_t  bus;

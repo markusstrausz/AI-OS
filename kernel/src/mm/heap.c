@@ -1,6 +1,7 @@
 #include "heap.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "../drivers/serial.h"
 #include "../lib/kstring.h"
 #include "../lib/panic.h"
 #include "../lib/sync.h"
@@ -37,19 +38,29 @@ static int heap_expand(size_t min_bytes)
     if (pages < 4)
         pages = 4;
 
+    if (pages > (UINT64_MAX - g_heap_end) / PAGE_SIZE) {
+        serial_printf("[HEAP] Heap address space exhausted\n");
+        return -1;
+    }
+
     uint64_t region_start = g_heap_end;
     uint64_t pml4 = vmm_get_kernel_pml4();
 
+    size_t mapped = 0;
     for (size_t i = 0; i < pages; ++i) {
         uint64_t phys = pmm_alloc_page();
-        if (!phys)
-            return -1;
-        if (vmm_map_page(pml4, g_heap_end, phys, VMM_PRESENT | VMM_WRITE | VMM_NX) != 0) {
-            pmm_free_page(phys);
-            return -1;
+        if (!phys) {
+            serial_printf("[HEAP] OOM expanding heap by %llu page(s)\n", (unsigned long long)pages);
+            goto rollback;
         }
-        g_heap_end += PAGE_SIZE;
+        if (vmm_map_page(pml4, g_heap_end + i * PAGE_SIZE, phys, VMM_PRESENT | VMM_WRITE | VMM_NX) != 0) {
+            pmm_free_page(phys);
+            serial_printf("[HEAP] VMM map failed expanding heap\n");
+            goto rollback;
+        }
+        ++mapped;
     }
+    g_heap_end += pages * PAGE_SIZE;
 
     size_t added_bytes = pages * PAGE_SIZE;
     if (g_tail && g_tail->is_free) {
@@ -70,6 +81,15 @@ static int heap_expand(size_t min_bytes)
         g_head = block;
     g_tail = block;
     return 0;
+
+rollback:
+    for (size_t i = 0; i < mapped; ++i) {
+        uint64_t va = region_start + i * PAGE_SIZE;
+        uint64_t pa = vmm_virt_to_phys(pml4, va, 0);
+        vmm_unmap_page(pml4, va);
+        if (pa) pmm_free_page(pa);
+    }
+    return -1;
 }
 
 void heap_init(size_t initial_pages)
@@ -107,39 +127,53 @@ void *kmalloc(size_t size)
 {
     if (size == 0)
         return 0;
+    if (size > SIZE_MAX - 15u - sizeof(HeapBlock) - (PAGE_SIZE - 1u)) {
+        serial_printf("[HEAP] Allocation too large: %llu bytes\n", (unsigned long long)size);
+        return 0;
+    }
 
     uint64_t flags = spinlock_acquire(&g_heap_lock);
     size_t wanted = align16(size);
 
     for (int attempt = 0; attempt < 2; ++attempt) {
+        HeapBlock *best = 0;
         HeapBlock *cur = g_head;
         while (cur) {
             if (cur->magic != HEAP_MAGIC) {
                 spinlock_release(&g_heap_lock, flags);
+                serial_printf("[HEAP] Corrupt header at 0x%llx magic=0x%x\n",
+                              (unsigned long long)(uintptr_t)cur, cur->magic);
                 kernel_panic("HEAP: corrupted block header in kmalloc");
             }
 
             if (cur->is_free && cur->size >= wanted) {
-                if (cur->size >= wanted + sizeof(HeapBlock) + 16) {
-                    HeapBlock *split = (HeapBlock *)((uint8_t *)(cur + 1) + wanted);
-                    split->magic   = HEAP_MAGIC;
-                    split->is_free = 1;
-                    split->size    = cur->size - wanted - sizeof(HeapBlock);
-                    split->prev    = cur;
-                    split->next    = cur->next;
-                    if (cur->next)
-                        cur->next->prev = split;
-                    else
-                        g_tail = split;
-                    cur->next = split;
-                    cur->size = wanted;
+                if (!best || cur->size < best->size) {
+                    best = cur;
+                    if (best->size == wanted)
+                        break; /* Exact fit */
                 }
-                cur->is_free = 0;
-                ++g_alloc_calls;
-                spinlock_release(&g_heap_lock, flags);
-                return (void *)(cur + 1);
             }
             cur = cur->next;
+        }
+        if (best) {
+            if (best->size - wanted >= sizeof(HeapBlock) + 16) {
+                HeapBlock *split = (HeapBlock *)((uint8_t *)(best + 1) + wanted);
+                split->magic   = HEAP_MAGIC;
+                split->is_free = 1;
+                split->size    = best->size - wanted - sizeof(HeapBlock);
+                split->prev    = best;
+                split->next    = best->next;
+                if (best->next)
+                    best->next->prev = split;
+                else
+                    g_tail = split;
+                best->next = split;
+                best->size = wanted;
+            }
+            best->is_free = 0;
+            ++g_alloc_calls;
+            spinlock_release(&g_heap_lock, flags);
+            return (void *)(best + 1);
         }
         if (heap_expand(wanted) != 0) {
             spinlock_release(&g_heap_lock, flags);
@@ -171,18 +205,60 @@ void *krealloc(void *ptr, size_t new_size)
         kfree(ptr);
         return 0;
     }
+    if (new_size > SIZE_MAX - 15u - sizeof(HeapBlock) - (PAGE_SIZE - 1u)) {
+        serial_printf("[HEAP] Reallocation too large: %llu bytes\n", (unsigned long long)new_size);
+        return 0;
+    }
 
-    HeapBlock *blk = ((HeapBlock *)ptr) - 1;
-    if (blk->magic != HEAP_MAGIC)
+    uint64_t addr = (uint64_t)(uintptr_t)ptr;
+    if (addr < KERNEL_HEAP_START + sizeof(HeapBlock) || addr >= g_heap_end || (addr & 15ULL) != 0) {
+        serial_printf("[HEAP] WARN invalid pointer in krealloc: 0x%llx\n", (unsigned long long)addr);
         kernel_panic("HEAP: invalid pointer passed to krealloc");
+    }
 
-    if (blk->size >= align16(new_size))
+    uint64_t flags = spinlock_acquire(&g_heap_lock);
+    HeapBlock *blk = ((HeapBlock *)ptr) - 1;
+    if (blk->magic != HEAP_MAGIC || blk->is_free) {
+        spinlock_release(&g_heap_lock, flags);
+        serial_printf("[HEAP] Corrupt or free block in krealloc: 0x%llx\n", (unsigned long long)addr);
+        kernel_panic("HEAP: invalid pointer passed to krealloc");
+    }
+
+    size_t old_size = blk->size;
+    size_t wanted = align16(new_size);
+    if (old_size >= wanted) {
+        if (old_size - wanted >= sizeof(HeapBlock) + 16) {
+            HeapBlock *split = (HeapBlock *)((uint8_t *)(blk + 1) + wanted);
+            split->magic   = HEAP_MAGIC;
+            split->is_free = 1;
+            split->size    = old_size - wanted - sizeof(HeapBlock);
+            split->prev    = blk;
+            split->next    = blk->next;
+            if (blk->next)
+                blk->next->prev = split;
+            else
+                g_tail = split;
+            blk->next = split;
+            blk->size = wanted;
+            if (split->next && split->next->is_free &&
+                ((uint8_t *)(split + 1) + split->size == (uint8_t *)split->next)) {
+                HeapBlock *nxt = split->next;
+                split->size += sizeof(HeapBlock) + nxt->size;
+                split->next = nxt->next;
+                if (nxt->next) nxt->next->prev = split;
+                else g_tail = split;
+                nxt->magic = 0;
+            }
+        }
+        spinlock_release(&g_heap_lock, flags);
         return ptr;
+    }
+    spinlock_release(&g_heap_lock, flags);
 
     void *next = kmalloc(new_size);
     if (!next)
         return 0;
-    kmemcpy(next, ptr, blk->size);
+    kmemcpy(next, ptr, old_size);
     kfree(ptr);
     return next;
 }
@@ -192,14 +268,24 @@ void kfree(void *ptr)
     if (!ptr)
         return;
 
+    uint64_t addr = (uint64_t)(uintptr_t)ptr;
+    if (addr < KERNEL_HEAP_START + sizeof(HeapBlock) || addr >= g_heap_end || (addr & 15ULL) != 0) {
+        serial_printf("[HEAP] WARN out-of-bounds/unaligned kfree ptr=0x%llx\n",
+                      (unsigned long long)addr);
+        kernel_panic("HEAP: invalid pointer in kfree");
+    }
+
     uint64_t flags = spinlock_acquire(&g_heap_lock);
     HeapBlock *blk = ((HeapBlock *)ptr) - 1;
     if (blk->magic != HEAP_MAGIC) {
         spinlock_release(&g_heap_lock, flags);
+        serial_printf("[HEAP] Invalid magic in kfree ptr=0x%llx magic=0x%x\n",
+                      (unsigned long long)addr, blk->magic);
         kernel_panic("HEAP: invalid or double-free pointer in kfree");
     }
     if (blk->is_free) {
         spinlock_release(&g_heap_lock, flags);
+        serial_printf("[HEAP] Double free detected ptr=0x%llx\n", (unsigned long long)addr);
         kernel_panic("HEAP: double free detected");
     }
 
@@ -246,10 +332,14 @@ void heap_get_stats(HeapStats *stats_out)
     HeapBlock *cur = g_head;
     while (cur) {
         stats_out->total_bytes += cur->size;
-        if (cur->is_free)
+        if (cur->is_free) {
             stats_out->free_bytes += cur->size;
-        else
+            ++stats_out->free_blocks;
+            if (cur->size > stats_out->largest_free)
+                stats_out->largest_free = cur->size;
+        } else {
             stats_out->used_bytes += cur->size;
+        }
         ++stats_out->block_count;
         cur = cur->next;
     }

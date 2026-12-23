@@ -1,5 +1,6 @@
 #include "vmm.h"
 #include "pmm.h"
+#include "../drivers/serial.h"
 #include "../lib/kstring.h"
 #include "../lib/panic.h"
 
@@ -57,6 +58,11 @@ static uint64_t *get_or_alloc_table(uint64_t *parent, uint64_t index, uint64_t i
 {
     uint64_t entry = parent[index];
     if (entry & VMM_PRESENT) {
+        if (entry & VMM_HUGE) {
+            serial_printf("[VMM ] ERROR: attempted to descend into huge page entry=0x%llx\n",
+                          (unsigned long long)entry);
+            return 0;
+        }
         if ((int_flags & VMM_USER) && !(entry & VMM_USER))
             parent[index] = entry | VMM_USER;
         return (uint64_t *)(uintptr_t)phys_to_virt(entry & VMM_ADDR_MASK);
@@ -159,9 +165,9 @@ void vmm_unmap_page(uint64_t pml4_phys, uint64_t virt_addr)
     uint64_t *p4 = (uint64_t *)(uintptr_t)phys_to_virt(pml4_phys);
     if (!(p4[i4] & VMM_PRESENT)) return;
     uint64_t *p3 = (uint64_t *)(uintptr_t)phys_to_virt(p4[i4] & VMM_ADDR_MASK);
-    if (!(p3[i3] & VMM_PRESENT)) return;
+    if (!(p3[i3] & VMM_PRESENT) || (p3[i3] & VMM_HUGE)) return;
     uint64_t *p2 = (uint64_t *)(uintptr_t)phys_to_virt(p3[i3] & VMM_ADDR_MASK);
-    if (!(p2[i2] & VMM_PRESENT)) return;
+    if (!(p2[i2] & VMM_PRESENT) || (p2[i2] & VMM_HUGE)) return;
     uint64_t *p1 = (uint64_t *)(uintptr_t)phys_to_virt(p2[i2] & VMM_ADDR_MASK);
 
     p1[i1] = 0;
@@ -182,8 +188,16 @@ uint64_t vmm_virt_to_phys(uint64_t pml4_phys, uint64_t virt_addr, uint64_t *flag
     if (!(p4[i4] & VMM_PRESENT)) return 0;
     uint64_t *p3 = (uint64_t *)(uintptr_t)phys_to_virt(p4[i4] & VMM_ADDR_MASK);
     if (!(p3[i3] & VMM_PRESENT)) return 0;
+    if (p3[i3] & VMM_HUGE) {
+        if (flags_out) *flags_out = p3[i3] & ~VMM_ADDR_MASK;
+        return (p3[i3] & 0x000FFFFFC0000000ULL) | (virt_addr & 0x3FFFFFFFULL);
+    }
     uint64_t *p2 = (uint64_t *)(uintptr_t)phys_to_virt(p3[i3] & VMM_ADDR_MASK);
     if (!(p2[i2] & VMM_PRESENT)) return 0;
+    if (p2[i2] & VMM_HUGE) {
+        if (flags_out) *flags_out = p2[i2] & ~VMM_ADDR_MASK;
+        return (p2[i2] & 0x000FFFFFFFE00000ULL) | (virt_addr & 0x1FFFFFULL);
+    }
     uint64_t *p1 = (uint64_t *)(uintptr_t)phys_to_virt(p2[i2] & VMM_ADDR_MASK);
     if (!(p1[i1] & VMM_PRESENT)) return 0;
 
@@ -232,6 +246,14 @@ void vmm_free_user_pml4(uint64_t pml4_phys)
 {
     if (!pml4_phys || pml4_phys == g_kernel_pml4)
         return;
+
+    uint64_t active_cr3 = 0;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(active_cr3));
+    if ((active_cr3 & VMM_ADDR_MASK) == (pml4_phys & VMM_ADDR_MASK)) {
+        serial_printf("[VMM ] WARN refusing to free active CR3=0x%llx\n",
+                      (unsigned long long)pml4_phys);
+        return;
+    }
 
     uint64_t *p4 = (uint64_t *)(uintptr_t)phys_to_virt(pml4_phys);
     for (int i4 = 0; i4 < 256; ++i4) {
@@ -362,6 +384,16 @@ int copy_user_str(uint64_t pml4_phys, char *dst, uint64_t user_va, size_t max_le
 int vmm_nx_enabled(void)
 {
     return g_nx_enabled;
+}
+
+void vmm_enable_nx_on_ap(void)
+{
+    if (!g_nx_enabled)
+        return;
+    uint32_t lo, hi;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xC0000080u));
+    lo |= (1u << 11);
+    __asm__ volatile("wrmsr" : : "a"(lo), "d"(hi), "c"(0xC0000080u));
 }
 
 void vmm_init(const struct limine_memmap_response *memmap,

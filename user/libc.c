@@ -19,7 +19,17 @@ static inline int64_t sc3(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3)
     return ret;
 }
 
-int64_t  sys_write(int fd, const void *buf, size_t len) { return sc3(1, (uint64_t)fd, (uint64_t)(uintptr_t)buf, len); }
+/* The kernel takes 4 KB at a time; callers expect everything to be written */
+int64_t  sys_write(int fd, const void *buf, size_t len)
+{
+    size_t done = 0;
+    do {
+        int64_t k = sc3(1, (uint64_t)fd, (uint64_t)(uintptr_t)buf + done, len - done);
+        if (k <= 0) return done ? (int64_t)done : k;
+        done += (size_t)k;
+    } while (done < len);
+    return (int64_t)done;
+}
 void     sys_yield(void)                                { (void)sc3(2, 0, 0, 0); }
 void     sys_sleep(uint64_t ms)                         { (void)sc3(3, ms, 0, 0); }
 uint64_t sys_getpid(void)                               { return (uint64_t)sc3(4, 0, 0, 0); }
@@ -81,92 +91,155 @@ int sys_net_http_get(const char *url, char *out, size_t cap, size_t *len_out)
     return rc;
 }
 
-/* --- Heap Allocator (free list over sys_sbrk) --- */
+int sys_stream_open(const char *host, int port, int use_tls)
+{
+    return (int)sc3(36, (uint64_t)(uintptr_t)host, (uint64_t)(uint16_t)port | (use_tls ? 0x10000u : 0u), 0);
+}
+int sys_stream_send(int id, const void *buf, size_t len) { return (int)sc3(37, (uint64_t)id, (uint64_t)(uintptr_t)buf, len); }
+int sys_stream_recv(int id, void *buf, size_t cap, uint32_t timeout_ms)
+{
+    return (int)sc3(38, (uint64_t)id, (uint64_t)(uintptr_t)buf, (uint64_t)(uint32_t)cap | ((uint64_t)timeout_ms << 32));
+}
+void sys_stream_close(int id) { (void)sc3(39, (uint64_t)id, 0, 0); }
+int64_t sys_time(void) { return sc3(41, 0, 0, 0); }
+int sys_disk_ready(void) { return (int)sc3(42, 0, 0, 0); }
+int sys_net_strerror(int code, char *out, size_t cap) { return (int)sc3(40, (uint64_t)(int64_t)code, (uint64_t)(uintptr_t)out, cap); }
+
+/* --- Heap: one tag in front of every block, free blocks in 64 lists by size.
+ * All operations take constant time except for the search in one size class. --- */
 #define UHEAP_MAGIC 0x55484541u
+#define UH_BINS 64
 
 typedef struct UBlk {
     uint32_t magic;
     uint32_t free;
-    size_t   size;
-    struct UBlk *next;
+    uint32_t size;                  /* including this header; 0 marks the end of a region */
+    uint32_t before;                /* size of the block in front, 0 = none */
 } UBlk;
+typedef struct UFree { UBlk b; struct UFree *next, *prev; } UFree;
 
-static UBlk *g_uheap_head = 0;
+static UFree *g_bins[UH_BINS];
+static UBlk  *g_heap_end;           /* end marker of the newest region */
+static size_t g_heap_total;
+
+static UBlk *blk_next(UBlk *b) { return (UBlk *)((uint8_t *)b + b->size); }
+
+static int bin_of(uint32_t size)
+{
+    if (size < 512) return (int)(size >> 4);                 /* 2..31: exact */
+    int lg = 31 - __builtin_clz(size);
+    int k = 32 + (lg - 9) * 2 + (int)((size >> (lg - 1)) & 1u);
+    return k < UH_BINS ? k : UH_BINS - 1;
+}
+
+static void bin_add(UBlk *b)
+{
+    UFree *f = (UFree *)b;
+    int k = bin_of(b->size);
+    b->free = 1;
+    f->prev = 0;
+    f->next = g_bins[k];
+    if (f->next) f->next->prev = f;
+    g_bins[k] = f;
+}
+
+static void bin_del(UBlk *b)
+{
+    UFree *f = (UFree *)b;
+    if (f->prev) f->prev->next = f->next; else g_bins[bin_of(b->size)] = f->next;
+    if (f->next) f->next->prev = f->prev;
+    b->free = 0;
+}
+
+/* Gives the part behind "want" bytes back; b must not be in a list */
+static void blk_split(UBlk *b, uint32_t want)
+{
+    uint32_t rest = b->size - want;
+    if (rest < 48) return;
+    b->size = want;
+    UBlk *r = blk_next(b);
+    r->magic = UHEAP_MAGIC;
+    r->size = rest;
+    r->before = want;
+    UBlk *n = blk_next(r);
+    if (n->free) { bin_del(n); r->size += n->size; n = blk_next(r); }
+    n->before = r->size;
+    bin_add(r);
+}
+
+static int heap_grow(uint32_t need)
+{
+    size_t step = g_heap_total < (1u << 20) ? 16384 : g_heap_total < (16u << 20) ? 262144 : 1048576;
+    size_t n = ((size_t)need + 2 * sizeof(UBlk) + 4095) & ~(size_t)4095;
+    if (n < step) n = step;
+    uint8_t *m = (uint8_t *)sys_sbrk((int64_t)n);
+    if (m == (uint8_t *)(intptr_t)-1 || !m) {
+        n = ((size_t)need + 2 * sizeof(UBlk) + 4095) & ~(size_t)4095;
+        m = (uint8_t *)sys_sbrk((int64_t)n);
+        if (m == (uint8_t *)(intptr_t)-1 || !m) return 0;
+    }
+    g_heap_total += n;
+    UBlk *b;
+    uint32_t before = 0;
+    if (g_heap_end && (uint8_t *)(g_heap_end + 1) == m) {    /* continues the last region */
+        b = g_heap_end;
+        before = b->before;
+        n += sizeof(UBlk);
+    } else {
+        size_t skip = (16u - ((uintptr_t)m & 15u)) & 15u;
+        b = (UBlk *)(m + skip);
+        n = (n - skip) & ~(size_t)15u;
+    }
+    b->magic = UHEAP_MAGIC;
+    b->free = 0;
+    b->size = (uint32_t)(n - sizeof(UBlk));
+    b->before = before;
+    g_heap_end = blk_next(b);
+    *g_heap_end = (UBlk){ UHEAP_MAGIC, 0, 0, b->size };
+    free(b + 1);                                             /* joins with a free block in front */
+    return 1;
+}
 
 void *malloc(size_t size)
 {
-    if (size == 0) size = 16;
-    size_t wanted = (size + 15u) & ~(size_t)15u;
-
-    UBlk *prev = 0;
-    for (UBlk *b = g_uheap_head; b; b = b->next) {
-        if (b->free && b->size >= wanted) {
-            if (b->size >= wanted + sizeof(UBlk) + 16) {
-                UBlk *sp = (UBlk *)((uint8_t *)(b + 1) + wanted);
-                sp->magic = UHEAP_MAGIC;
-                sp->free  = 1;
-                sp->size  = b->size - wanted - sizeof(UBlk);
-                sp->next  = b->next;
-                b->next   = sp;
-                b->size   = wanted;
-            }
-            b->free = 0;
-            return (void *)(b + 1);
-        }
-        prev = b;
+    if (size > 0x3FFFFFFFu) return 0;
+    uint32_t want = ((uint32_t)size + (uint32_t)sizeof(UBlk) + 15u) & ~15u;
+    if (want < 32) want = 32;
+    for (int round = 0; round < 2; ++round) {
+        for (int k = bin_of(want); k < UH_BINS; ++k)
+            for (UFree *f = g_bins[k]; f; f = f->next)
+                if (f->b.size >= want) {
+                    bin_del(&f->b);
+                    blk_split(&f->b, want);
+                    return &f->b + 1;
+                }
+        if (!heap_grow(want)) return 0;
     }
-
-    size_t chunk = sizeof(UBlk) + wanted;
-    if (chunk < 4096) chunk = 4096;
-    chunk = (chunk + 4095u) & ~(size_t)4095u;
-    void *mem = sys_sbrk((int64_t)chunk);
-    if (mem == (void *)(intptr_t)-1 || !mem)
-        return 0;
-
-    UBlk *nb = (UBlk *)mem;
-    nb->magic = UHEAP_MAGIC;
-    nb->free  = 1;
-    nb->size  = chunk - sizeof(UBlk);
-    nb->next  = 0;
-    if (prev) prev->next = nb;
-    else g_uheap_head = nb;
-
-    if (nb->size >= wanted + sizeof(UBlk) + 16) {
-        UBlk *sp = (UBlk *)((uint8_t *)(nb + 1) + wanted);
-        sp->magic = UHEAP_MAGIC;
-        sp->free  = 1;
-        sp->size  = nb->size - wanted - sizeof(UBlk);
-        sp->next  = 0;
-        nb->next  = sp;
-        nb->size  = wanted;
-    }
-    nb->free = 0;
-    return (void *)(nb + 1);
+    return 0;
 }
 
 void free(void *ptr)
 {
     if (!ptr) return;
-    UBlk *b = ((UBlk *)ptr) - 1;
-    if (b->magic != UHEAP_MAGIC) return;
-    b->free = 1;
-    /* Coalesce adjacent free blocks */
-    for (UBlk *cur = g_uheap_head; cur && cur->next; ) {
-        if (cur->free && cur->next->free &&
-            (uint8_t *)(cur + 1) + cur->size == (uint8_t *)cur->next) {
-            cur->size += sizeof(UBlk) + cur->next->size;
-            cur->next = cur->next->next;
-        } else {
-            cur = cur->next;
-        }
+    UBlk *b = (UBlk *)ptr - 1;
+    if (b->magic != UHEAP_MAGIC || b->free) return;
+    UBlk *n = blk_next(b);
+    if (n->free) { bin_del(n); n->magic = 0; b->size += n->size; }
+    if (b->before) {
+        UBlk *p = (UBlk *)((uint8_t *)b - b->before);
+        if (p->free) { bin_del(p); p->size += b->size; b->magic = 0; b = p; }
     }
+    blk_next(b)->before = b->size;
+    bin_add(b);
 }
+
+size_t malloc_usable_size(void *ptr) { return ptr ? ((UBlk *)ptr - 1)->size - sizeof(UBlk) : 0; }
 
 void *calloc(size_t count, size_t size)
 {
-    size_t tot = count * size;
-    void *p = malloc(tot);
-    if (p) memset(p, 0, tot);
+    if (size && count > (size_t)-1 / size) return 0;
+    void *p = malloc(count * size);
+    if (p) memset(p, 0, count * size);
     return p;
 }
 
@@ -174,12 +247,26 @@ void *realloc(void *ptr, size_t new_size)
 {
     if (!ptr) return malloc(new_size);
     if (new_size == 0) { free(ptr); return 0; }
-    UBlk *b = ((UBlk *)ptr) - 1;
-    if (b->magic != UHEAP_MAGIC) return 0;
-    if (b->size >= new_size) return ptr;
+    UBlk *b = (UBlk *)ptr - 1;
+    if (b->magic != UHEAP_MAGIC || new_size > 0x3FFFFFFFu) return 0;
+    uint32_t want = ((uint32_t)new_size + (uint32_t)sizeof(UBlk) + 15u) & ~15u;
+    if (want < 32) want = 32;
+    if (b->size < want) {
+        UBlk *n = blk_next(b);
+        if (n->free && b->size + n->size >= want) {
+            bin_del(n);
+            n->magic = 0;
+            b->size += n->size;
+            blk_next(b)->before = b->size;
+        }
+    }
+    if (b->size >= want) {
+        blk_split(b, want);
+        return ptr;
+    }
     void *np = malloc(new_size);
     if (!np) return 0;
-    memcpy(np, ptr, b->size);
+    memcpy(np, ptr, b->size - sizeof(UBlk));
     free(ptr);
     return np;
 }
@@ -187,9 +274,10 @@ void *realloc(void *ptr, size_t new_size)
 /* --- Memory & Strings --- */
 void *memcpy(void *dst, const void *src, size_t n)
 {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    void *d = dst;
+    size_t q = n >> 3, r = n & 7u;
+    __asm__ volatile("rep movsq" : "+D"(d), "+S"(src), "+c"(q) : : "memory");
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(r) : : "memory");
     return dst;
 }
 
@@ -197,18 +285,19 @@ void *memmove(void *dst, const void *src, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; ++i) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; --i) d[i - 1] = s[i - 1];
-    }
+    if (d <= s || d >= s + n) return memcpy(dst, src, n);  /* rep movs copies upwards */
+    while (n >= 8) { uint64_t t; n -= 8; __builtin_memcpy(&t, s + n, 8); __builtin_memcpy(d + n, &t, 8); }
+    while (n > 0) { --n; d[n] = s[n]; }
     return dst;
 }
 
 void *memset(void *dst, int c, size_t n)
 {
-    uint8_t *d = (uint8_t *)dst;
-    for (size_t i = 0; i < n; ++i) d[i] = (uint8_t)c;
+    void *d = dst;
+    size_t q = n >> 3, r = n & 7u;
+    uint64_t v = (uint64_t)(uint8_t)c * 0x0101010101010101ULL;
+    __asm__ volatile("rep stosq" : "+D"(d), "+c"(q) : "a"(v) : "memory");
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(r) : "a"(v) : "memory");
     return dst;
 }
 
@@ -388,21 +477,29 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
         if (*p != '%') { put_ch(buf, cap, &pos, *p); continue; }
         ++p;
         char pad = ' ';
-        int width = 0, is_long = 0, prec = -1;
-        if (*p == '0') { pad = '0'; ++p; }
+        int width = 0, is_long = 0, prec = -1, left = 0;
+        while (*p == '-' || *p == '0' || *p == '+') { if (*p == '-') left = 1; else if (*p == '0') pad = '0'; ++p; }
+        if (*p == '*') { width = va_arg(ap, int); ++p; if (width < 0) { left = 1; width = -width; } }
         while (*p >= '0' && *p <= '9') { width = width * 10 + (*p - '0'); ++p; }
+        int min = width;
+        if (left) { width = 0; pad = ' '; }
         if (*p == '.') {
             ++p; prec = 0;
+            if (*p == '*') { prec = va_arg(ap, int); ++p; }
             while (*p >= '0' && *p <= '9') { prec = prec * 10 + (*p - '0'); ++p; }
         }
-        while (*p == 'l') { is_long++; ++p; }
+        while (*p == 'l' || *p == 'z' || *p == 'j' || *p == 't') { is_long++; ++p; }
+        while (*p == 'h') ++p;
         char spec = *p;
+        if (!spec) break;
+        size_t start = pos;
         if (spec == 's') {
             const char *s = va_arg(ap, const char *);
             if (!s) s = "(null)";
-            int slen = (int)strlen(s);
+            int slen = 0;
+            while (s[slen] && (prec < 0 || slen < prec)) ++slen;
             for (int i = slen; i < width; ++i) put_ch(buf, cap, &pos, ' ');
-            while (*s) put_ch(buf, cap, &pos, *s++);
+            for (int i = 0; i < slen; ++i) put_ch(buf, cap, &pos, s[i]);
         } else if (spec == 'c') {
             put_ch(buf, cap, &pos, (char)va_arg(ap, int));
         } else if (spec == 'd' || spec == 'i') {
@@ -445,6 +542,7 @@ int vsnprintf(char *buf, size_t cap, const char *fmt, va_list ap)
         } else if (spec == '%') {
             put_ch(buf, cap, &pos, '%');
         }
+        if (left) while (pos - start < (size_t)min) put_ch(buf, cap, &pos, ' ');
     }
     buf[(pos < cap) ? pos : (cap - 1)] = '\0';
     return (int)pos;
@@ -656,10 +754,8 @@ void uwin_text(UWindow *win, int32_t x, int32_t y, uint32_t fg, uint32_t scale, 
     if (!win || !win->fb || !s) return;
     if (scale == 0) scale = 1;
     int32_t cx = x;
-    for (; *s; ++s) {
-        unsigned char c = (unsigned char)*s;
-        if (c < 0x20 || c > 0x7E) c = '?';
-        const uint8_t *glyph = font8x8_basic[c - 0x20];
+    while (*s) {
+        const uint8_t *glyph = font8x8_glyph(font8x8_next(&s));
         for (int row = 0; row < 8; ++row) {
             uint8_t bits = glyph[row];
             for (int col = 0; col < 8; ++col) {
@@ -678,10 +774,32 @@ void uwin_flush(UWindow *win)
     if (win) (void)sc3(21, (uint64_t)win->handle, 0, 0);
 }
 
+void uwin_resizable(UWindow *win, int32_t min_w, int32_t min_h)
+{
+    if (win && win->handle >= 0) (void)sc3(43, (uint64_t)win->handle, 0, ((uint64_t)(uint32_t)min_w << 16) | (uint32_t)min_h);
+}
+
+int uwin_all_keys = 0;
+
 int uwin_poll(UWindow *win, WinEvent *ev)
 {
     if (!win || !ev) return -1;
-    return (int)sc3(22, (uint64_t)win->handle, (uint64_t)(uintptr_t)ev, 0);
+    int rc = (int)sc3(22, (uint64_t)win->handle, (uint64_t)(uintptr_t)ev, 0);
+    if (rc == 1 && ev->type == EV_RESIZE) {
+        uint64_t va = 0;
+        if (ev->x == win->w && ev->y == win->h) return rc;
+        if ((int)sc3(43, (uint64_t)win->handle, ((uint64_t)(uint32_t)ev->x << 16) | (uint32_t)ev->y, (uint64_t)(uintptr_t)&va) == 0 && va) {
+            win->w = ev->x;
+            win->h = ev->y;
+            win->fb = (uint32_t *)(uintptr_t)va;
+        }
+        return rc;
+    }
+    if (rc == 1 && ev->type == EV_KEY && !uwin_all_keys && ev->key >= KEY_SHIFTED && ev->key < KEY_CTRLED + 8) {
+        static const uint8_t order[8] = { KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_HOME, KEY_END, KEY_PGUP, KEY_PGDN };
+        ev->key = order[(ev->key - KEY_SHIFTED) & 7u];
+    }
+    return rc;
 }
 
 void uwin_destroy(UWindow *win)

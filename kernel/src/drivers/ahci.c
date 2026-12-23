@@ -1,6 +1,7 @@
 #include "drivers/ahci.h"
 #include "drivers/pci.h"
 #include "drivers/serial.h"
+#include "fs/diskguard.h"
 #include "fs/fat32.h"
 #include "fs/vfs.h"
 #include "mm/heap.h"
@@ -315,7 +316,7 @@ int ahci_read_sectors(uint64_t lba, uint32_t count, void *buf)
 
 int ahci_write_sectors(uint64_t lba, uint32_t count, const void *buf)
 {
-    if (!g_ahci_ready || !buf || count == 0 || count > 128)
+    if (!g_ahci_ready || !buf || count == 0 || count > 128 || !diskguard_allows(lba, count))
         return -1;
     uint64_t flags = spinlock_acquire(&g_ahci_lock);
     kmemcpy(g_dma_virt, buf, (size_t)count * 512u);
@@ -360,9 +361,10 @@ int ahci_vfs_sync(void)
         return -1;
 
     if (fat32_is_mounted()) {
+        if (fat32_disk_volume() != 0 || !fat32v_writable(0)) return -1; /* only for our own built-in disk */
         fat32_mkdir("/home");
-        VfsNode *nodes[24];
-        int n = vfs_list("/home", nodes, 24);
+        VfsNode *nodes[VFS_MAX_CHILDREN];
+        int n = vfs_list("/home", nodes, VFS_MAX_CHILDREN);
         int saved = 0;
         for (int i = 0; i < n; ++i) {
             if (nodes[i]->type != VFS_FILE)
@@ -379,17 +381,13 @@ int ahci_vfs_sync(void)
     if (g_sectors < AIOS_DISK_LBA + AIOS_DISK_SECTORS)
         return -1;
 
-    /* Safety: never overwrite LBA 2048 if sector 0 has an unrecognized partition table */
-    uint8_t mbr[512];
-    if (ahci_read_sectors(0, 1, mbr) == 0 && mbr[510] == 0x55 && mbr[511] == 0xAA) {
-        uint8_t lba_check[512];
-        if (ahci_read_sectors(AIOS_DISK_LBA, 1, lba_check) != 0)
-            return -1;
-        const DiskVfsHeader *eh = (const DiskVfsHeader *)lba_check;
-        if (eh->magic != AIOS_DISK_MAGIC) {
-            serial_puts("[AHCI] Refusing raw LBA 2048 write over existing partition table; run 'format fat32'\n");
-            return -1;
-        }
+    /* Safety: only where our own store already is. Everything else may be somebody's data. */
+    uint8_t lba_check[512];
+    if (fat32v_is_mounted(0) || ahci_read_sectors(AIOS_DISK_LBA, 1, lba_check) != 0)
+        return -1;
+    if (((const DiskVfsHeader *)lba_check)->magic != AIOS_DISK_MAGIC) {
+        serial_puts("[AHCI] No MariniOS store on this disk, not writing; run 'format fat32'\n");
+        return -1;
     }
 
     static uint8_t blk[AIOS_DISK_SECTORS * 512u];
@@ -398,8 +396,8 @@ int ahci_vfs_sync(void)
     DiskVfsHeader *hdr = (DiskVfsHeader *)blk;
     hdr->magic = AIOS_DISK_MAGIC;
 
-    VfsNode *nodes[24];
-    int n = vfs_list("/home", nodes, 24);
+    VfsNode *nodes[VFS_MAX_CHILDREN];
+    int n = vfs_list("/home", nodes, VFS_MAX_CHILDREN);
     uint32_t data_off = (uint32_t)sizeof(DiskVfsHeader);
     uint32_t cnt = 0;
 
@@ -421,7 +419,9 @@ int ahci_vfs_sync(void)
     hdr->data_bytes = data_off - (uint32_t)sizeof(DiskVfsHeader);
     hdr->checksum   = simple_sum(blk + sizeof(DiskVfsHeader), hdr->data_bytes);
 
+    diskguard_open(AIOS_DISK_LBA, AIOS_DISK_SECTORS);
     int rc = ahci_write_sectors(AIOS_DISK_LBA, AIOS_DISK_SECTORS, blk);
+    diskguard_close();
     if (rc == 0)
         serial_printf("[AHCI] Persisted %u /home file(s) (%u B) to SATA LBA %llu\n",
                       cnt, hdr->data_bytes, (unsigned long long)AIOS_DISK_LBA);

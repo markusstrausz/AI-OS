@@ -1,12 +1,19 @@
 #include "serial.h"
 #include "io.h"
+#include "../cpu/idt.h"
+#include "../cpu/pic.h"
 #include "../lib/kstring.h"
 #include "../lib/sync.h"
 
 #define COM1_PORT 0x3F8
+#define SERIAL_RX_CAP 1024
 
 static int serial_ready = 0;
 static Spinlock g_serial_lock = {0};
+static Spinlock g_rx_lock = {0};
+static uint8_t g_rx_buf[SERIAL_RX_CAP];
+static uint32_t g_rx_head, g_rx_tail;
+static int g_rx_overflow;
 
 void serial_init(void)
 {
@@ -34,6 +41,51 @@ void serial_init(void)
 static int is_transmit_empty(void)
 {
     return (inb(COM1_PORT + 5) & 0x20) != 0;
+}
+
+static void serial_rx_irq(const InterruptFrame *frame)
+{
+    (void)frame;
+    uint64_t f = spinlock_acquire(&g_rx_lock);
+    uint8_t status;
+    while (((status = inb(COM1_PORT + 5)) & 0x01u) != 0) {
+        uint8_t ch = inb(COM1_PORT);
+        uint32_t next = (g_rx_head + 1u) % SERIAL_RX_CAP;
+        if (next == g_rx_tail || (status & 0x02u))
+            g_rx_overflow = 1;
+        if (next != g_rx_tail) {
+            g_rx_buf[g_rx_head] = ch;
+            g_rx_head = next;
+        }
+    }
+    if (status & 0x02u) g_rx_overflow = 1;
+    spinlock_release(&g_rx_lock, f);
+}
+
+int serial_start_input(void)
+{
+    if (!serial_ready) return -1;
+    irq_register(4, serial_rx_irq);
+    serial_rx_irq(NULL);
+    pic_unmask(4);
+    outb(COM1_PORT + 1, 0x01);
+    return 0;
+}
+
+int serial_try_getc(void)
+{
+    uint64_t f = spinlock_acquire(&g_rx_lock);
+    int ch = -1;
+    if (g_rx_overflow) {
+        g_rx_overflow = 0;
+        g_rx_tail = g_rx_head;
+        ch = -2;
+    } else if (g_rx_head != g_rx_tail) {
+        ch = g_rx_buf[g_rx_tail];
+        g_rx_tail = (g_rx_tail + 1u) % SERIAL_RX_CAP;
+    }
+    spinlock_release(&g_rx_lock, f);
+    return ch;
 }
 
 void serial_putc(char ch)

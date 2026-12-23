@@ -1735,8 +1735,8 @@ static PyVal *m_time_ticks_ms(int argc, PyVal **argv) { (void)argc; (void)argv; 
 static PyVal *m_os_listdir(int argc, PyVal **argv)
 {
     const char *path = (argc >= 1 && argv[0]->type == PY_STR) ? argv[0]->u.str.s : "/";
-    DirEntry ents[24];
-    int n = sys_readdir(path, ents, 24);
+    static DirEntry ents[200];
+    int n = sys_readdir(path, ents, 200);
     if (n < 0) return py_err("OSError: listdir('%s')", path);
     PyVal *r = py_list();
     for (int i = 0; i < n; ++i) { PyVal *s = py_str(ents[i].name); seq_push(r, s); py_dec(s); }

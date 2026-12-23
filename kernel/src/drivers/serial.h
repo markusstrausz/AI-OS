@@ -4,6 +4,9 @@
 #include <stdarg.h>
 
 void serial_init(void);
+int  serial_start_input(void);
+/* Returns a byte, -1 if empty, or -2 if input was lost. */
+int  serial_try_getc(void);
 void serial_putc(char ch);
 void serial_puts(const char *str);
 void serial_printf(const char *fmt, ...);

@@ -18,6 +18,7 @@
 #include "drivers/timer.h"
 #include "drivers/xhci.h"
 #include "fs/fat32.h"
+#include "fs/usbvol.h"
 #include "fs/tar.h"
 #include "fs/vfs.h"
 #include "net/gemini.h"
@@ -260,6 +261,47 @@ void shell_init(ShellState *st, ShellPrintFn print_fn, ShellOpenAppFn open_fn, v
     st->ctx = ctx;
 }
 
+static void sh_disk_describe(ShellState *st) {
+    static char d[2048];
+    char line[200];
+    fat32_internal_describe(d, sizeof(d));
+    sh_puts(st, d);
+    if (fat32v_is_mounted(0)) {
+        ksnprintf(line, sizeof(line), "FAT32 unter %s, Schreiben %s\n", fat32_disk_volume() == 0 ? "/disk" : "/intern",
+                  fat32v_writable(0) ? "erlaubt" : "gesperrt (disk unlock)");
+        sh_puts(st, line);
+    }
+    if (fat32_disk_volume() > 0 && fat32_disk_volume() != FAT32_NONE) {
+        ksnprintf(line, sizeof(line), "/disk ist der USB-Stick unter %s\n", usbvol_path(fat32_disk_volume() - 1));
+        sh_puts(st, line);
+    }
+}
+
+/* Erasing the built-in disk takes two steps: the first call shows what is on it and a number,
+ * only the same command with this number within two minutes really does it. */
+static int sh_erase_confirmed(ShellState *st, const char *what, const char *code) {
+    static uint32_t want = 0;
+    static uint64_t until = 0;
+    static char want_what[24];
+    char line[240];
+    if (!ahci_is_ready() && !nvme_is_ready()) { sh_puts(st, "Keine interne Platte gefunden\n"); return 0; }
+    uint32_t got = 0;
+    for (const char *c = code; *c >= '0' && *c <= '9' && got < 100000; ++c) got = got * 10u + (uint32_t)(*c - '0');
+    int ok = want != 0 && got == want && kstrcmp(what, want_what) == 0 && timer_uptime_ms() < until;
+    want = 0;
+    if (ok) return 1;
+    if (code[0]) sh_puts(st, "Die Zahl stimmt nicht oder ist abgelaufen. Nichts wurde gelöscht.\n");
+    sh_disk_describe(st);
+    want = 1000u + (uint32_t)((timer_uptime_ms() * 2654435761ull >> 16) % 9000u);
+    until = timer_uptime_ms() + 120000u;
+    kstrncpy(want_what, what, sizeof(want_what));
+    ksnprintf(line, sizeof(line), "ACHTUNG: ALLES auf dieser Platte wird gelöscht, auch Windows und eigene Dateien!\n"
+              "Wirklich löschen? Dann innerhalb von 2 Minuten eingeben:  %s %u\n", what, want);
+    serial_printf("[DISK] asked before erasing: %s %u\n", what, want);
+    sh_puts(st, line);
+    return 0;
+}
+
 static void shell_exec_single(ShellState *st, const char *cmdline) {
     if (!st || !cmdline) return;
 
@@ -286,8 +328,9 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
             "  writer/htmled/paint/viewer/calc   Desktop Productivity Apps\n"
             "  keymap [us|de] / clip [txt] Keyboard layout & system clipboard\n"
             "  fetch / hwcheck / selftest  System info, PC check & self-tests\n"
-            "  diskinfo / format / sync    AHCI/NVMe/USB FAT32 disk & persistence\n"
-            "  install [format]            Install bootable MariniOS UEFI to /disk\n"
+            "  disk [unlock|lock]          Built-in disk: show, allow or forbid writing\n"
+            "  format fat32 / sync         Erase built-in disk (asks first) / save /home\n"
+            "  install [format]            Install MariniOS on the built-in disk (asks first)\n"
             "  env / export K=V / cmd &    Environment vars & background tasks\n"
             "  ps / kill / reap  Tasks & memory / terminate / clear dead\n"
             "  crashes/crashtest Ring-3 crash log & live fault isolation test\n"
@@ -296,10 +339,11 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
             "  ping / nslookup   ICMP ping & DNS resolve\n"
             "  ntp / httpget     NTP clock & HTTP/1.0 download\n"
             "  httpd [start [p]|stop|status] Built-in HTTP/1.0 web server\n"
-            "  browse <url>      Open Web Browser (http://, https://, file://)\n"
+            "  browse [url]      Open Web Browser (http://, https://, file://)\n"
             "  gemini <prompt>   Ask Gemini AI (geminikey/geminiurl)\n"
             "  beep / chime      AC97 / PC-Speaker audio test\n"
             "  res [WxH]         Show or switch screen resolution live\n"
+            "  usb [eject|mount] USB sticks: list, remove safely, mount again\n"
             "  open <app> [arg]  Open GUI (ide|browser|gemini|notes|crash|sysmon|hw)\n"
             "  reboot / poweroff Reboot or shut down PC\n");
     } else if (kstrcmp(cmd, "pwd") == 0) {
@@ -309,21 +353,23 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         char arg[128], path[128];
         next_token(&p, arg, sizeof(arg));
         build_path(st->cwd, arg[0] ? arg : ".", path, sizeof(path));
-        VfsNode *nodes[24];
-        int count = vfs_list(path, nodes, 24);
+        VfsItem *items = (VfsItem *)kmalloc(VFS_LIST_MAX * sizeof(VfsItem));
+        int count = items ? vfs_list_copy(path, items, VFS_LIST_MAX) : -1;
         if (count < 0) {
+            if (items) kfree(items);
             sh_puts(st, "ls: directory not found\n");
             return;
         }
         for (int i = 0; i < count; i++) {
-            if (nodes[i]->type == VFS_DIR) {
-                ksnprintf(line, sizeof(line), "  [DIR]  %s/\n", nodes[i]->name);
+            if (items[i].type == VFS_DIR) {
+                ksnprintf(line, sizeof(line), "  [DIR]  %s/\n", items[i].name);
             } else {
                 ksnprintf(line, sizeof(line), "  [FILE] %-18s (%llu B)\n",
-                          nodes[i]->name, (unsigned long long)nodes[i]->size);
+                          items[i].name, (unsigned long long)items[i].size);
             }
             sh_puts(st, line);
         }
+        kfree(items);
     } else if (kstrcmp(cmd, "cd") == 0) {
         char arg[128], path[128];
         next_token(&p, arg, sizeof(arg));
@@ -760,49 +806,77 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
                       c->online, (unsigned long long)c->heartbeats);
             sh_puts(st, line);
         }
-    } else if (kstrcmp(cmd, "diskinfo") == 0) {
-        if (!ahci_is_ready()) {
-            sh_puts(st, "AHCI SATA: no active disk detected\n");
+    } else if (kstrcmp(cmd, "diskinfo") == 0 || kstrcmp(cmd, "disk") == 0) {
+        char sub[16];
+        next_token(&p, sub, sizeof(sub));
+        if (kstrcmp(sub, "unlock") == 0) {
+            int rc = fat32_internal_unlock();
+            sh_puts(st, rc == 0 ? "Interne Platte: Schreiben ist erlaubt, bis zum Ausschalten oder 'disk lock'\n"
+                      : rc == -2 ? "Das ist die Startpartition des Rechners. Sie bleibt gesperrt, sonst startet er vielleicht nicht mehr.\n"
+                                 : "Auf der internen Platte ist keine FAT32-Partition, die beschrieben werden könnte.\n");
+        } else if (kstrcmp(sub, "lock") == 0) {
+            fat32_internal_lock();
+            sh_puts(st, "Interne Platte: schreibgeschützt\n");
+        } else if (sub[0]) {
+            sh_puts(st, "disk | disk unlock | disk lock\n");
         } else {
-            ksnprintf(line, sizeof(line), "AHCI SATA: '%s' (%llu sectors, %llu MiB)\n",
-                      ahci_model(), (unsigned long long)ahci_sector_count(),
-                      (unsigned long long)((ahci_sector_count() * 512ULL) / (1024ULL * 1024ULL)));
-            sh_puts(st, line);
-            if (fat32_is_mounted()) {
-                char lbl[16];
-                uint64_t tot_kib = 0, part_lba = 0;
-                const char *pkind = "MBR";
-                fat32_get_info(lbl, sizeof(lbl), &tot_kib, 0, &pkind, &part_lba);
-                ksnprintf(line, sizeof(line), "FAT32    : mounted at /disk (%s LBA %llu, %llu MiB, label='%s')\n",
-                          pkind, (unsigned long long)part_lba, (unsigned long long)(tot_kib / 1024ULL), lbl);
-                sh_puts(st, line);
-            } else {
-                sh_puts(st, "FAT32    : not mounted (run 'format fat32' to initialize)\n");
-            }
+            sh_disk_describe(st);
         }
     } else if (kstrcmp(cmd, "format") == 0) {
-        char arg[32];
+        char arg[32], code[16];
         next_token(&p, arg, sizeof(arg));
+        next_token(&p, code, sizeof(code));
         if (kstrcmp(arg, "fat32") != 0) {
-            sh_puts(st, "Usage: format fat32\n");
-        } else if (!ahci_is_ready()) {
-            sh_puts(st, "format: no AHCI SATA disk attached\n");
-        } else if (fat32_format_disk("AI-OS DISK ") == 0) {
-            sh_puts(st, "format: formatted AHCI disk as MBR+FAT32, mounted at /disk\n");
-        } else {
-            sh_puts(st, "format: failed (disk < 35 MiB or I/O error)\n");
+            sh_puts(st, "format fat32: löscht die ganze interne Platte und richtet sie für MariniOS ein (fragt vorher nach)\n");
+        } else if (sh_erase_confirmed(st, "format fat32", code)) {
+            sh_puts(st, fat32_format_disk("AI-OS DISK ") == 0 ? "format: fertig, die Platte ist jetzt /disk\n"
+                                                              : "format: fehlgeschlagen (Platte unter 35 MB oder Schreibfehler)\n");
         }
     } else if (kstrcmp(cmd, "sync") == 0) {
         if (!ahci_is_ready()) {
-            sh_puts(st, "sync: no AHCI SATA disk attached\n");
+            sh_puts(st, "sync: keine SATA-Platte. Zum Behalten: Menü Sichern\n");
         } else if (ahci_vfs_sync() == 0) {
             if (fat32_is_mounted())
                 sh_puts(st, "sync: persisted /home/* to FAT32 /disk/home\n");
             else
                 sh_puts(st, "sync: persisted /home/* to SATA AHCI disk (LBA 2048)\n");
         } else {
-            sh_puts(st, "sync: write error (if disk has MBR/GPT, run 'format fat32')\n");
+            sh_puts(st, "sync: nicht gesichert, die interne Platte gehört nicht MariniOS oder ist schreibgeschützt (disk). Zum Behalten: Menü Sichern\n");
         }
+    } else if (kstrcmp(cmd, "usb") == 0) {
+        char sub[16], which[16];
+        next_token(&p, sub, sizeof(sub));
+        next_token(&p, which, sizeof(which));
+        int only = -1;
+        for (int i = 0; i < XHCI_MAX_MSC; ++i)
+            if (kstrcmp(which, usbvol_path(i)) == 0 || kstrcmp(which, usbvol_path(i) + 1) == 0) only = i;
+        int done = 0;
+        for (int i = 0; i < XHCI_MAX_MSC; ++i) {
+            if (which[0] && only != i) continue;
+            if (kstrcmp(sub, "eject") == 0) {
+                if (!usbvol_mounted(i)) continue;
+                int rc = usbvol_eject(i);
+                ksnprintf(line, sizeof(line), rc == 0 ? "%s: ausgeworfen, der Stick kann abgezogen werden\n"
+                                                      : "%s: Schreibfehler beim Auswerfen, Daten bitte prüfen\n", usbvol_path(i));
+                sh_puts(st, line);
+                done = 1;
+            } else if (kstrcmp(sub, "mount") == 0) {
+                if (usbvol_remount(i) == 0) { sh_puts(st, "usb: wird eingebunden\n"); done = 1; }
+            } else if (xhci_msc_present(i)) {
+                done = 1;
+                if (!usbvol_mounted(i)) {
+                    ksnprintf(line, sizeof(line), "%s: '%s' angesteckt, nicht eingebunden\n", usbvol_path(i), xhci_msc_name(i));
+                } else {
+                    char lbl[16];
+                    uint64_t tot = 0;
+                    fat32v_get_info(i + 1, lbl, sizeof(lbl), &tot, 0, 0, 0);
+                    ksnprintf(line, sizeof(line), "%s: '%s' FAT32 '%s', %llu MB, frei %llu MB\n", usbvol_path(i), xhci_msc_name(i),
+                              lbl, (unsigned long long)(tot / 1024u), (unsigned long long)(fat32v_free_kib(i + 1) / 1024u));
+                }
+                sh_puts(st, line);
+            }
+        }
+        if (!done) sh_puts(st, "usb: kein passender USB-Stick (usb | usb eject [usb] | usb mount)\n");
     } else if (kstrcmp(cmd, "usbinfo") == 0) {
         ksnprintf(line, sizeof(line),
                   "xHCI USB 3.0: %s | HID=%d (kbd=%s, mouse=%s) events=%llu\n",
@@ -833,6 +907,51 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
                       ip_s, gw_s, dns_s,
                       (unsigned long long)tx, (unsigned long long)rx);
             sh_puts(st, line);
+        }
+    } else if (kstrcmp(cmd, "netdiag") == 0) {
+        NetDiagStats nd;
+        net_get_diag(&nd);
+        ksnprintf(line, sizeof(line),
+                  "Network Diagnostics:\n"
+                  "  TCP retransmits : %llu\n"
+                  "  IP bad checksum : %llu\n"
+                  "  DNS queries/fail: %llu / %llu\n"
+                  "  FW allow / drop : %llu / %llu\n",
+                  (unsigned long long)nd.tcp_retransmits,
+                  (unsigned long long)nd.ip_bad_csum,
+                  (unsigned long long)nd.dns_queries,
+                  (unsigned long long)nd.dns_failures,
+                  (unsigned long long)nd.fw_allowed,
+                  (unsigned long long)nd.fw_dropped);
+        sh_puts(st, line);
+    } else if (kstrcmp(cmd, "fw") == 0) {
+        char sub[16], arg1[24], arg2[16];
+        next_token(&p, sub, sizeof(sub));
+        next_token(&p, arg1, sizeof(arg1));
+        next_token(&p, arg2, sizeof(arg2));
+        if (kstrcmp(sub, "clear") == 0) {
+            net_fw_clear();
+            sh_puts(st, "Firewall rules cleared.\n");
+        } else if ((kstrcmp(sub, "drop") == 0 || kstrcmp(sub, "allow") == 0) && arg1[0]) {
+            uint8_t proto = 0;
+            if (kstrcmp(arg1, "icmp") == 0) proto = 1;
+            else if (kstrcmp(arg1, "tcp") == 0) proto = 6;
+            else if (kstrcmp(arg1, "udp") == 0) proto = 17;
+            uint32_t dport32 = 0;
+            for (int i = 0; arg2[i] >= '0' && arg2[i] <= '9'; ++i)
+                dport32 = dport32 * 10u + (uint32_t)(arg2[i] - '0');
+            uint16_t dport = (dport32 <= 65535u) ? (uint16_t)dport32 : 0;
+            uint8_t act = (kstrcmp(sub, "drop") == 0) ? NET_FW_ACTION_DROP : NET_FW_ACTION_ALLOW;
+            int id = net_fw_add_rule(proto, 0, 0, dport, act);
+            if (id >= 0) {
+                ksnprintf(line, sizeof(line), "Firewall rule #%d added: %s %s port=%u\n",
+                          id, sub, arg1, (unsigned)dport);
+                sh_puts(st, line);
+            } else {
+                sh_puts(st, "Firewall rule table full.\n");
+            }
+        } else {
+            sh_puts(st, "Usage: fw <allow|drop> <any|icmp|tcp|udp> [dport] | fw clear\n");
         }
     } else if (kstrcmp(cmd, "dhcp") == 0) {
         if (!net_is_ready()) {
@@ -897,7 +1016,7 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         size_t blen = 0;
         int code = net_http_get(url, http_body, sizeof(http_body), &blen);
         if (code < 0) {
-            ksnprintf(line, sizeof(line), "httpget: failed (err=%d)\n", code);
+            ksnprintf(line, sizeof(line), "httpget: failed: %s (err=%d)\n", net_http_strerror(code), code);
             sh_puts(st, line);
             return;
         }
@@ -969,11 +1088,11 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
         (void)cc_compile_file(src_path, out_path, diag, sizeof(diag));
         sh_puts(st, diag);
         sh_puts(st, "\n");
-    } else if (kstrcmp(cmd, "browse") == 0) {
-        char url[160];
+    } else if (kstrcmp(cmd, "browse") == 0 || kstrcmp(cmd, "browser") == 0) {
+        char url[256];
         next_token(&p, url, sizeof(url));
         if (st->open_app)
-            st->open_app("browser", url[0] ? url : "file:///home/welcome.html", st->ctx);
+            st->open_app("browser", url[0] ? url : NULL, st->ctx);
     } else if (kstrcmp(cmd, "geminikey") == 0) {
         char key[128];
         next_token(&p, key, sizeof(key));
@@ -1026,6 +1145,25 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
     } else if (kstrcmp(cmd, "reap") == 0) {
         sched_reap_dead();
         sh_puts(st, "Reaped dead task slots and freed kernel stacks\n");
+    } else if (kstrcmp(cmd, "prio") == 0) {
+        char a1[24], a2[16];
+        next_token(&p, a1, sizeof(a1));
+        next_token(&p, a2, sizeof(a2));
+        if (a1[0] < '0' || a1[0] > '9' || a2[0] < '0' || a2[0] > '3') {
+            sh_puts(st, "Usage: prio <pid> <0..3>\n");
+            return;
+        }
+        uint32_t pid = 0;
+        for (int i = 0; a1[i] >= '0' && a1[i] <= '9'; i++)
+            pid = pid * 10u + (uint32_t)(a1[i] - '0');
+        uint8_t pr = (uint8_t)(a2[0] - '0');
+        if (sched_set_priority(pid, pr) == 0) {
+            ksnprintf(line, sizeof(line), "Set PID %u priority to %u\n", pid, (unsigned)pr);
+            sh_puts(st, line);
+        } else {
+            ksnprintf(line, sizeof(line), "prio: PID %u not found\n", pid);
+            sh_puts(st, line);
+        }
     } else if (kstrcmp(cmd, "crashes") == 0) {
         char arg[32];
         next_token(&p, arg, sizeof(arg));
@@ -1582,17 +1720,23 @@ static void shell_exec_single(ShellState *st, const char *cmdline) {
             env_set(kbuf, eq + 1);
         }
     } else if (kstrcmp(cmd, "install") == 0) {
-        char arg[16];
+        char arg[16], code[16];
         next_token(&p, arg, sizeof(arg));
+        next_token(&p, code, sizeof(code));
         if (kstrcmp(arg, "format") == 0) {
-            sh_puts(st, "Formatting /disk as FAT32 (MARINIOS)...\n");
+            if (!sh_erase_confirmed(st, "install format", code)) return;
+            sh_puts(st, "Die Platte wird eingerichtet ...\n");
             if (fat32_format_disk("MARINIOS") != 0) {
-                sh_puts(st, "install: FAT32 format failed\n");
+                sh_puts(st, "install: Einrichten fehlgeschlagen (Platte unter 35 MB oder Schreibfehler)\n");
                 return;
             }
+        } else if (fat32_disk_volume() != 0) { /* a foreign disk or none; never onto a stick */
+            sh_puts(st, "install: keine von MariniOS eingerichtete interne Platte.\n"
+                        "'install format' löscht die ganze interne Platte und installiert dort (fragt vorher nach).\n");
+            return;
         }
-        if (!fat32_is_mounted()) {
-            sh_puts(st, "install: no FAT32 disk mounted at /disk\n");
+        if (!fat32v_writable(0)) {
+            sh_puts(st, "install: die interne Platte ist schreibgeschützt ('disk unlock')\n");
             return;
         }
         const void *kimg = NULL, *initrd = NULL;
